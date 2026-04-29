@@ -49,3 +49,4 @@ Extension ini dibuat untuk **tujuan edukasi dan latihan** saja. Penggunaan di pe
 - **Stockfish.js** (bundled chess engine)
 - **MutationObserver** untuk real-time board tracking
 - **Premium Dark Theme** dengan glassmorphism effects
+# DeepGambit
