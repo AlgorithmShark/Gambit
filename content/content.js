@@ -1,0 +1,665 @@
+/* ============================================
+   DeepGambit — Content Script for chess.com
+   Reads board state, communicates with Stockfish,
+   highlights best moves or auto-plays them.
+   ============================================ */
+
+(function () {
+  'use strict';
+
+  // ─── State ───
+  let settings = {
+    difficulty: 'intermediate',
+    customDepth: 10, customSkill: 10,
+    playMode: 'hint', humanLike: true,
+    humanDelayMin: 1000, humanDelayMax: 5000,
+    enabled: false, showArrows: true, autoRun: false
+  };
+  let engine = null;
+  let engineReady = false;
+  let analyzing = false;
+  let lastAnalyzedFen = '';
+  let lastBoardState = '';
+  let cachedSide = 'w';
+  let playerColor = 'w';
+  let boardObserver = null;
+  let statusEl = null;
+  let evalBarEl = null;
+  let arrowSvg = null;
+
+  // ─── Difficulty Presets ───
+  const PRESETS = {
+    beginner: { depth: 4, skill: 2, moveTime: 500 },
+    intermediate: { depth: 8, skill: 10, moveTime: 1000 },
+    expert: { depth: 14, skill: 17, moveTime: 1500 },
+    extreme: { depth: 22, skill: 20, moveTime: 2000 }
+  };
+
+  // ─── Piece Mapping ───
+  const PIECE_MAP = {
+    'wp': 'P', 'wn': 'N', 'wb': 'B', 'wr': 'R', 'wq': 'Q', 'wk': 'K',
+    'bp': 'p', 'bn': 'n', 'bb': 'b', 'br': 'r', 'bq': 'q', 'bk': 'k'
+  };
+
+  // ═══════════════════════════════════════════
+  //  BOARD READER — Parse chess.com DOM to FEN
+  // ═══════════════════════════════════════════
+
+  function getBoardElement() {
+    return document.querySelector('wc-chess-board') ||
+      document.querySelector('chess-board') ||
+      document.querySelector('.board');
+  }
+
+  function detectPlayerColor() {
+    const board = getBoardElement();
+    if (!board) return 'w';
+    // chess.com flips the board via a CSS class or attribute
+    const flipped = board.classList.contains('flipped') ||
+      board.getAttribute('data-flipped') === 'true';
+    return flipped ? 'b' : 'w';
+  }
+
+  function readBoardPieces() {
+    const board = getBoardElement();
+    if (!board) return null;
+
+    // 8x8 grid, row 0 = rank 8, row 7 = rank 1
+    const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+    const pieces = board.querySelectorAll('.piece');
+
+    pieces.forEach(el => {
+      const classes = Array.from(el.classList);
+      let pieceCode = null;
+      let sq = null;
+
+      classes.forEach(cls => {
+        if (PIECE_MAP[cls]) pieceCode = PIECE_MAP[cls];
+        const m = cls.match(/^square-(\d)(\d)$/);
+        if (m) sq = { file: parseInt(m[1]) - 1, rank: parseInt(m[2]) - 1 };
+      });
+
+      if (pieceCode && sq) {
+        grid[7 - sq.rank][sq.file] = pieceCode;
+      }
+    });
+
+    return grid;
+  }
+
+  function gridToFen(grid) {
+    if (!grid) return null;
+    const rows = grid.map(row => {
+      let fen = '';
+      let empty = 0;
+      row.forEach(cell => {
+        if (!cell) { empty++; }
+        else { if (empty) { fen += empty; empty = 0; } fen += cell; }
+      });
+      if (empty) fen += empty;
+      return fen;
+    });
+    return rows.join('/');
+  }
+
+  function guessSideToMove() {
+    // Count half-moves in the move list. This is 100% stable and prevents FEN toggling.
+    const halfMoves = document.querySelectorAll('wc-move-list .node, vertical-move-list .node, .move-list-container .node, .move-text-component');
+    if (halfMoves.length > 0) {
+      return (halfMoves.length % 2 === 0) ? 'w' : 'b';
+    }
+
+    return 'w'; // default, white moves first at the start of the game
+  }
+
+  function getCurrentFen() {
+    const grid = readBoardPieces();
+    if (!grid) return null;
+    const piecePlacement = gridToFen(grid);
+    const side = guessSideToMove();
+    // Simplified FEN with default castling/en-passant
+    return `${piecePlacement} ${side} KQkq - 0 1`;
+  }
+
+  // ═══════════════════════════════════════════
+  //  STOCKFISH ENGINE BRIDGE
+  // ═══════════════════════════════════════════
+
+  function initEngine() {
+    try {
+      // In Manifest V3, content scripts cannot create a Worker from a chrome-extension:// URL 
+      // directly on sites with strict CSPs. We use a Blob URL workaround instead.
+      const stockfishUrl = chrome.runtime.getURL('engine/stockfish.js');
+      const workerCode = `
+        try {
+          importScripts('${stockfishUrl}');
+          console.log('[Worker] Stockfish loaded via importScripts');
+        } catch (err) {
+          console.error('[Worker] Failed to import stockfish:', err);
+        }
+      `;
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      const workerUrl = URL.createObjectURL(blob);
+
+      console.log('[DeepGambit] Worker URL:', workerUrl);
+
+      engine = new Worker(workerUrl);
+      console.log('[DeepGambit] Worker created successfully');
+
+      engine.onmessage = function (e) {
+        const line = typeof e.data === 'string' ? e.data : e.data?.data || '';
+        console.log('[DeepGambit] Engine message:', line.substring(0, 50));
+        handleEngineMessage(line);
+      };
+
+      engine.onerror = function (err) {
+        console.error('[DeepGambit] Engine worker error:', err);
+        console.error('[DeepGambit] Error details:', {
+          message: err.message,
+          filename: err.filename,
+          lineno: err.lineno
+        });
+        updateStatus('Engine Error', 'inactive');
+      };
+
+      engine.postMessage('uci');
+      updateStatus('Loading Engine...', 'thinking');
+      console.log('[DeepGambit] UCI command sent to engine');
+    } catch (err) {
+      console.error('[DeepGambit] Failed to init engine:', err);
+      console.error('[DeepGambit] Error stack:', err.stack);
+      updateStatus('Engine Failed', 'inactive');
+    }
+  }
+
+  function handleEngineMessage(line) {
+    if (line === 'uciok') {
+      engine.postMessage('isready');
+    } else if (line === 'readyok') {
+      engineReady = true;
+      updateStatus('Ready', 'active');
+      console.log('[DeepGambit] Stockfish ready');
+      if (settings.enabled) startWatching();
+    } else if (line.startsWith('info') && line.includes('score')) {
+      parseEvaluation(line);
+    } else if (line.startsWith('bestmove')) {
+      const parts = line.split(' ');
+      const bestMove = parts[1];
+      if (bestMove && bestMove !== '(none)') {
+        onBestMove(bestMove);
+      }
+      analyzing = false;
+      updateStatus(settings.enabled ? 'Watching' : 'Idle', 'active');
+    }
+  }
+
+  function parseEvaluation(line) {
+    const cpMatch = line.match(/score cp (-?\d+)/);
+    const mateMatch = line.match(/score mate (-?\d+)/);
+    let evalText = '';
+    let evalClass = '';
+
+    if (mateMatch) {
+      const m = parseInt(mateMatch[1]);
+      evalText = m > 0 ? `M${m}` : `-M${Math.abs(m)}`;
+      evalClass = m > 0 ? 'positive' : 'negative';
+    } else if (cpMatch) {
+      const cp = parseInt(cpMatch[1]) / 100;
+      evalText = (cp >= 0 ? '+' : '') + cp.toFixed(1);
+      evalClass = cp >= 0 ? 'positive' : 'negative';
+    }
+
+    if (evalText && evalBarEl) {
+      evalBarEl.querySelector('.deepgambit-eval-value').textContent = evalText;
+      evalBarEl.querySelector('.deepgambit-eval-value').className = 'deepgambit-eval-value ' + evalClass;
+      evalBarEl.classList.add('visible');
+    }
+  }
+
+  function getBookMove(fen) {
+    if (settings.difficulty !== 'expert' && settings.difficulty !== 'extreme') return null;
+    const parts = fen.split(' ');
+    const coreFen = `${parts[0]} ${parts[1]} ${parts[2]}`;
+    const book = {
+      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq": "e2e4",
+      "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq": "c7c5",
+      "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq": "g8f6",
+      "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq": "g1f3",
+      "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq": "g1f3"
+    };
+    return book[coreFen] || null;
+  }
+
+  function analyzePosition(fen) {
+    if (!engine || !engineReady || analyzing) return;
+    analyzing = true;
+    updateStatus('Thinking...', 'thinking');
+
+    // Fast opening book for expert/extreme
+    const bookMove = getBookMove(fen);
+    if (bookMove) {
+      setTimeout(() => {
+        handleEngineMessage(`bestmove ${bookMove}`);
+      }, 300);
+      return;
+    }
+
+    const preset = PRESETS[settings.difficulty] || PRESETS.intermediate;
+    const depth = settings.difficulty === 'custom' ? settings.customDepth : preset.depth;
+    const skill = settings.difficulty === 'custom' ? settings.customSkill : preset.skill;
+    const moveTime = settings.difficulty === 'custom' ? 2000 : preset.moveTime;
+
+    engine.postMessage(`setoption name Skill Level value ${skill}`);
+    engine.postMessage(`position fen ${fen}`);
+    engine.postMessage(`go depth ${depth} movetime ${moveTime}`);
+  }
+
+
+  // ═══════════════════════════════════════════
+  //  MOVE EXECUTION & HIGHLIGHTING
+  // ═══════════════════════════════════════════
+
+  function uciToSquares(uci) {
+    // e.g., "e2e4" -> { from: {file:4, rank:1}, to: {file:4, rank:3} }
+    const files = 'abcdefgh';
+    return {
+      from: { file: files.indexOf(uci[0]), rank: parseInt(uci[1]) - 1 },
+      to: { file: files.indexOf(uci[2]), rank: parseInt(uci[3]) - 1 },
+      promotion: uci[4] || null
+    };
+  }
+
+  function squareToClass(sq) {
+    return `square-${sq.file + 1}${sq.rank + 1}`;
+  }
+
+  function clearHighlights() {
+    document.querySelectorAll('.deepgambit-highlight, .deepgambit-arrow-layer').forEach(el => el.remove());
+  }
+
+  function highlightMove(move) {
+    clearHighlights();
+    const board = getBoardElement();
+    if (!board) return;
+
+    const boardRect = board.getBoundingClientRect();
+    const sqSize = boardRect.width / 8;
+    const isFlipped = playerColor === 'b';
+
+    // Highlight FROM square
+    const fromEl = document.createElement('div');
+    fromEl.className = 'deepgambit-highlight deepgambit-highlight-from';
+    fromEl.style.width = sqSize + 'px';
+    fromEl.style.height = sqSize + 'px';
+    fromEl.style.left = (isFlipped ? (7 - move.from.file) : move.from.file) * sqSize + 'px';
+    fromEl.style.top = (isFlipped ? move.from.rank : (7 - move.from.rank)) * sqSize + 'px';
+    board.appendChild(fromEl);
+
+    // Highlight TO square
+    const toEl = document.createElement('div');
+    toEl.className = 'deepgambit-highlight deepgambit-highlight-to';
+    toEl.style.width = sqSize + 'px';
+    toEl.style.height = sqSize + 'px';
+    toEl.style.left = (isFlipped ? (7 - move.to.file) : move.to.file) * sqSize + 'px';
+    toEl.style.top = (isFlipped ? move.to.rank : (7 - move.to.rank)) * sqSize + 'px';
+    board.appendChild(toEl);
+
+    // Draw arrow if enabled
+    if (settings.showArrows) drawArrow(board, move, sqSize, isFlipped);
+
+    // Update eval bar with move text
+    if (evalBarEl) {
+      const files = 'abcdefgh';
+      const moveText = `${files[move.from.file]}${move.from.rank + 1} → ${files[move.to.file]}${move.to.rank + 1}`;
+      evalBarEl.querySelector('.deepgambit-eval-move').textContent = moveText;
+    }
+  }
+
+  function drawArrow(board, move, sqSize, isFlipped) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.classList.add('deepgambit-arrow-layer');
+    svg.setAttribute('viewBox', `0 0 ${sqSize * 8} ${sqSize * 8}`);
+
+    const x1 = ((isFlipped ? (7 - move.from.file) : move.from.file) + 0.5) * sqSize;
+    const y1 = ((isFlipped ? move.from.rank : (7 - move.from.rank)) + 0.5) * sqSize;
+    const x2 = ((isFlipped ? (7 - move.to.file) : move.to.file) + 0.5) * sqSize;
+    const y2 = ((isFlipped ? move.to.rank : (7 - move.to.rank)) + 0.5) * sqSize;
+
+    // Shorten line for arrowhead
+    const dx = x2 - x1, dy = y2 - y1;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    const headLen = sqSize * 0.3;
+    const nx = dx / len, ny = dy / len;
+    const ex = x2 - nx * headLen, ey = y2 - ny * headLen;
+
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    line.setAttribute('x1', x1); line.setAttribute('y1', y1);
+    line.setAttribute('x2', ex); line.setAttribute('y2', ey);
+    line.classList.add('deepgambit-arrow-line');
+    svg.appendChild(line);
+
+    // Arrowhead
+    const head = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+    const px = -ny * headLen * 0.5, py = nx * headLen * 0.5;
+    head.setAttribute('points',
+      `${x2},${y2} ${ex + px},${ey + py} ${ex - px},${ey - py}`);
+    head.classList.add('deepgambit-arrow-head');
+    svg.appendChild(head);
+
+    board.appendChild(svg);
+  }
+
+  function autoMove(moveData) {
+    const board = getBoardElement();
+    if (!board) return;
+
+    const boardRect = board.getBoundingClientRect();
+    const sqSize = boardRect.width / 8;
+    const isFlipped = playerColor === 'b';
+
+    const fromX = boardRect.left + ((isFlipped ? (7 - moveData.from.file) : moveData.from.file) + 0.5) * sqSize;
+    const fromY = boardRect.top + ((isFlipped ? moveData.from.rank : (7 - moveData.from.rank)) + 0.5) * sqSize;
+    const toX = boardRect.left + ((isFlipped ? (7 - moveData.to.file) : moveData.to.file) + 0.5) * sqSize;
+    const toY = boardRect.top + ((isFlipped ? moveData.to.rank : (7 - moveData.to.rank)) + 0.5) * sqSize;
+
+    // Simulate human-like mouse movement using PointerEvents (required for modern chess.com)
+    const evtOpts = { bubbles: true, cancelable: true, view: window, pointerId: 1, isPrimary: true };
+
+    // Mouse down on source
+    const downEvt = new PointerEvent('pointerdown', { ...evtOpts, clientX: fromX, clientY: fromY, button: 0 });
+    document.elementFromPoint(fromX, fromY)?.dispatchEvent(downEvt);
+
+    // Animate mouse movement
+    const steps = settings.humanLike ? 8 : 2;
+    let step = 0;
+
+    function doStep() {
+      step++;
+      const t = step / steps;
+      // Ease-in-out curve
+      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      const cx = fromX + (toX - fromX) * ease;
+      const cy = fromY + (toY - fromY) * ease;
+
+      const moveEvt = new PointerEvent('pointermove', { ...evtOpts, clientX: cx, clientY: cy, button: 0 });
+      document.elementFromPoint(cx, cy)?.dispatchEvent(moveEvt);
+
+      if (step < steps) {
+        setTimeout(doStep, settings.humanLike ? 20 + Math.random() * 30 : 5);
+      } else {
+        // Mouse up on target
+        setTimeout(() => {
+          const upEvt = new PointerEvent('pointerup', { ...evtOpts, clientX: toX, clientY: toY, button: 0 });
+          document.elementFromPoint(toX, toY)?.dispatchEvent(upEvt);
+
+          // Handle promotion
+          if (moveData.promotion) {
+            setTimeout(() => selectPromotion(moveData.promotion), 200);
+          }
+
+          showNotification('Move played ✓');
+          clearHighlights();
+        }, settings.humanLike ? 30 + Math.random() * 50 : 10);
+      }
+    }
+
+    setTimeout(doStep, settings.humanLike ? 50 : 10);
+  }
+
+  function selectPromotion(piece) {
+    // Chess.com shows promotion modal; click the right piece
+    const map = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' };
+    const name = map[piece] || 'queen';
+    const btn = document.querySelector(
+      `.promotion-piece[data-piece="${name}"], .promotion-area .${piece}, [class*="promotion"] [class*="${name}"]`
+    );
+    if (btn) btn.click();
+  }
+
+  // ═══════════════════════════════════════════
+  //  HUMAN-LIKE DELAY SIMULATION
+  // ═══════════════════════════════════════════
+
+  function getHumanDelay() {
+    if (!settings.humanLike) return 100;
+    const min = settings.humanDelayMin || 1000;
+    const max = settings.humanDelayMax || 5000;
+    // Gaussian-like distribution centered around the middle
+    const u1 = Math.random(), u2 = Math.random();
+    const gaussian = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    const normalized = Math.max(0, Math.min(1, 0.5 + gaussian * 0.2));
+    return min + (max - min) * normalized;
+  }
+
+  function onBestMove(uciMove) {
+    const moveData = uciToSquares(uciMove);
+
+    if (settings.playMode === 'auto') {
+      const delay = getHumanDelay();
+      updateStatus(`Moving in ${(delay / 1000).toFixed(1)}s...`, 'thinking');
+
+      const savedFen = lastAnalyzedFen;
+
+      setTimeout(() => {
+        // Abort if the board state changed during our delay (prevents premoves/stale moves)
+        const grid = readBoardPieces();
+        if (!grid) return;
+        const currentBoard = gridToFen(grid);
+        const currentFen = `${currentBoard} ${cachedSide} KQkq - 0 1`;
+
+        if (currentFen !== savedFen) {
+          console.log('[DeepGambit] Auto-move aborted. Board state changed.');
+          return;
+        }
+
+        autoMove(moveData);
+        updateStatus('Watching', 'active');
+      }, delay);
+    } else {
+      // Hint mode: just highlight
+      highlightMove(moveData);
+      updateStatus('Hint Ready', 'active');
+    }
+  }
+
+  // ═══════════════════════════════════════════
+  //  BOARD WATCHING (MutationObserver)
+  // ═══════════════════════════════════════════
+
+  function startWatching() {
+    stopWatching();
+    const board = getBoardElement();
+    if (!board) {
+      // Retry after delay
+      setTimeout(startWatching, 2000);
+      return;
+    }
+
+    playerColor = detectPlayerColor();
+    console.log('[DeepGambit] Watching board. Player color:', playerColor);
+
+    boardObserver = new MutationObserver(() => {
+      if (!settings.enabled) return;
+      // Re-detect color if it seems wrong (e.g. board flipped mid-game)
+      const currentColor = detectPlayerColor();
+      if (currentColor !== playerColor) {
+        playerColor = currentColor;
+        lastAnalyzedFen = ''; // Reset to force re-analysis
+        lastBoardState = '';
+      }
+      checkForNewPosition();
+    });
+
+    boardObserver.observe(board, {
+      childList: true, subtree: true,
+      attributes: true, attributeFilter: ['class', 'style']
+    });
+
+    // Also watch for page navigation (new game)
+    const gameContainer = document.querySelector('#board-layout-main, .board-layout-main, .game-layout');
+    if (gameContainer) {
+      const navObserver = new MutationObserver(() => {
+        playerColor = detectPlayerColor();
+        lastAnalyzedFen = '';
+        lastBoardState = '';
+      });
+      navObserver.observe(gameContainer, { childList: true, subtree: true });
+    }
+
+    // Initial check
+    checkForNewPosition();
+    updateStatus('Watching', 'active');
+  }
+
+  function stopWatching() {
+    if (boardObserver) {
+      boardObserver.disconnect();
+      boardObserver = null;
+    }
+    clearHighlights();
+    analyzing = false;
+  }
+
+  let checkDebounce = null;
+  function checkForNewPosition() {
+    clearTimeout(checkDebounce);
+    checkDebounce = setTimeout(() => {
+      const grid = readBoardPieces();
+      if (!grid) return;
+
+      const currentBoard = gridToFen(grid);
+
+      if (currentBoard !== lastBoardState) {
+        // Board pieces physically changed
+        lastBoardState = currentBoard;
+        cachedSide = guessSideToMove(); // LOCK the side-to-move
+        clearHighlights();
+        analyzing = false; // Reset analyzing state for new board
+      }
+
+      const fen = `${currentBoard} ${cachedSide} KQkq - 0 1`;
+
+      if (cachedSide !== playerColor) {
+        return; // Not our turn, wait. Arrow is already cleared if board changed.
+      }
+
+      // It's our turn. Have we already analyzed this exact FEN?
+      if (fen === lastAnalyzedFen) {
+        return; // Already analyzing or analyzed. Arrow will stay fixed.
+      }
+
+      lastAnalyzedFen = fen;
+      analyzePosition(fen);
+    }, 300);
+  }
+
+  // ═══════════════════════════════════════════
+  //  UI ELEMENTS
+  // ═══════════════════════════════════════════
+
+  function createUI() {
+    // Status badge
+    statusEl = document.createElement('div');
+    statusEl.className = 'deepgambit-status';
+    statusEl.innerHTML = `
+      <div class="deepgambit-status-dot inactive"></div>
+      <span class="deepgambit-status-text">DeepGambit Off</span>
+    `;
+    statusEl.addEventListener('click', () => {
+      settings.enabled = !settings.enabled;
+      chrome.runtime.sendMessage({ type: 'TOGGLE_ENGINE', enabled: settings.enabled });
+      if (settings.enabled) {
+        startWatching();
+      } else {
+        stopWatching();
+        updateStatus('Off', 'inactive');
+      }
+    });
+    document.body.appendChild(statusEl);
+
+    // Eval bar
+    evalBarEl = document.createElement('div');
+    evalBarEl.className = 'deepgambit-eval-bar';
+    evalBarEl.innerHTML = `
+      <div class="deepgambit-eval-label">Evaluation</div>
+      <div class="deepgambit-eval-value">0.0</div>
+      <div class="deepgambit-eval-move"></div>
+    `;
+    document.body.appendChild(evalBarEl);
+  }
+
+  function updateStatus(text, state) {
+    if (!statusEl) return;
+    statusEl.querySelector('.deepgambit-status-text').textContent = `DeepGambit: ${text}`;
+    const dot = statusEl.querySelector('.deepgambit-status-dot');
+    dot.className = 'deepgambit-status-dot';
+    if (state === 'inactive') dot.classList.add('inactive');
+    else if (state === 'thinking') dot.classList.add('thinking');
+    // 'active' = default green
+  }
+
+  function showNotification(msg) {
+    const el = document.createElement('div');
+    el.className = 'deepgambit-notification';
+    el.textContent = msg;
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 3200);
+  }
+
+  // ═══════════════════════════════════════════
+  //  SETTINGS SYNC
+  // ═══════════════════════════════════════════
+
+  function loadSettings() {
+    chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (res) => {
+      if (res) {
+        settings = { ...settings, ...res };
+        if (settings.enabled && engineReady) startWatching();
+      }
+    });
+  }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg.type === 'SETTINGS_UPDATED') {
+      const wasEnabled = settings.enabled;
+      settings = { ...settings, ...msg.settings };
+
+      if (settings.enabled && !wasEnabled && engineReady) {
+        startWatching();
+        updateStatus('Watching', 'active');
+      } else if (!settings.enabled && wasEnabled) {
+        stopWatching();
+        updateStatus('Off', 'inactive');
+      }
+
+      // If difficulty changed, re-analyze current position
+      if (settings.enabled && engineReady) {
+        lastAnalyzedFen = '';
+        checkForNewPosition();
+      }
+    }
+
+    if (msg.type === 'ANALYZE_NOW') {
+      lastAnalyzedFen = '';
+      checkForNewPosition();
+    }
+  });
+
+  // ═══════════════════════════════════════════
+  //  INIT
+  // ═══════════════════════════════════════════
+
+  function init() {
+    console.log('[DeepGambit] Chess AI Assistant loaded on chess.com');
+    createUI();
+    loadSettings();
+    initEngine();
+  }
+
+  // Wait for page to be ready
+  if (document.readyState === 'complete') {
+    init();
+  } else {
+    window.addEventListener('load', init);
+  }
+})();
