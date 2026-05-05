@@ -64,11 +64,24 @@
 
     // Arrows
     $('#arrows-toggle').checked = settings.showArrows !== false;
+
+    // MultiPV
+    if (settings.multiPV) {
+      $('#multipv-slider').value = settings.multiPV;
+      $('#multipv-val').textContent = settings.multiPV;
+    }
   }
 
   // ─── Save Settings ───
   function save() {
     chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings });
+  }
+
+  // Debounced save for slider drags (prevents excessive writes)
+  let saveTimer = null;
+  function debouncedSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(save, 300);
   }
 
   // ─── Status Bar ───
@@ -109,14 +122,14 @@
   $('#custom-depth').addEventListener('input', (e) => {
     settings.customDepth = parseInt(e.target.value);
     $('#depth-val').textContent = settings.customDepth;
-    save();
+    debouncedSave();
   });
 
   // Custom skill slider
   $('#custom-skill').addEventListener('input', (e) => {
     settings.customSkill = parseInt(e.target.value);
     $('#skill-val').textContent = settings.customSkill;
-    save();
+    debouncedSave();
   });
 
   // Play mode buttons
@@ -140,31 +153,36 @@
   $('#delay-min').addEventListener('input', (e) => {
     settings.humanDelayMin = parseInt(e.target.value);
     $('#delay-min-val').textContent = (settings.humanDelayMin / 1000).toFixed(1) + 's';
-    // Ensure max >= min
     if (settings.humanDelayMax < settings.humanDelayMin) {
       settings.humanDelayMax = settings.humanDelayMin;
       $('#delay-max').value = settings.humanDelayMax;
       $('#delay-max-val').textContent = (settings.humanDelayMax / 1000).toFixed(1) + 's';
     }
-    save();
+    debouncedSave();
   });
 
   $('#delay-max').addEventListener('input', (e) => {
     settings.humanDelayMax = parseInt(e.target.value);
     $('#delay-max-val').textContent = (settings.humanDelayMax / 1000).toFixed(1) + 's';
-    // Ensure min <= max
     if (settings.humanDelayMin > settings.humanDelayMax) {
       settings.humanDelayMin = settings.humanDelayMax;
       $('#delay-min').value = settings.humanDelayMin;
       $('#delay-min-val').textContent = (settings.humanDelayMin / 1000).toFixed(1) + 's';
     }
-    save();
+    debouncedSave();
   });
 
   // Arrows toggle
   $('#arrows-toggle').addEventListener('change', (e) => {
     settings.showArrows = e.target.checked;
     save();
+  });
+
+  // MultiPV slider
+  $('#multipv-slider').addEventListener('input', (e) => {
+    settings.multiPV = parseInt(e.target.value);
+    $('#multipv-val').textContent = settings.multiPV;
+    debouncedSave();
   });
 
   // ─── Init ───

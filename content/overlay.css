@@ -139,12 +139,25 @@
   to { opacity: 1; transform: translateY(0); }
 }
 
+.deepgambit-eval-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
 .deepgambit-eval-label {
   font-size: 11px;
   color: rgba(255, 255, 255, 0.5);
   text-transform: uppercase;
   letter-spacing: 1px;
-  margin-bottom: 6px;
+}
+
+.deepgambit-depth {
+  font-size: 10px;
+  color: rgba(76, 217, 100, 0.7);
+  font-weight: 600;
+  letter-spacing: 0.5px;
 }
 
 .deepgambit-eval-value {
@@ -160,6 +173,49 @@
   font-size: 13px;
   color: rgba(255, 255, 255, 0.7);
   margin-top: 4px;
+}
+
+/* === MultiPV Lines === */
+.deepgambit-eval-lines {
+  display: none;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.deepgambit-eval-lines.visible {
+  display: block;
+}
+
+.deepgambit-eval-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 11px;
+}
+
+.deepgambit-eval-line + .deepgambit-eval-line {
+  border-top: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.deepgambit-eval-line-score {
+  font-weight: 700;
+  min-width: 42px;
+  font-size: 11px;
+}
+
+.deepgambit-eval-line-score.positive { color: #4cd964; }
+.deepgambit-eval-line-score.negative { color: #ff3b30; }
+
+.deepgambit-eval-line-moves {
+  color: rgba(255, 255, 255, 0.5);
+  font-family: 'Courier New', monospace;
+  font-size: 10px;
+  letter-spacing: 0.3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* === Move made notification === */

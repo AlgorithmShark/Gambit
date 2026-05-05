@@ -22,6 +22,19 @@
 - Smooth mouse movement dengan easing curve
 - Gaussian-distributed timing untuk variasi natural
 
+### 📊 MultiPV Analysis (v1.1)
+- Menampilkan top N kandidat langkah terbaik (1-5 lines)
+- Evaluasi real-time dengan depth progress indicator
+- Principal Variation moves ditampilkan di overlay
+
+### ⌨️ Keyboard Shortcut
+- **Ctrl+Shift+G** — Toggle engine on/off tanpa membuka popup
+
+### 🛡️ Reliability (v1.1)
+- Engine timeout recovery — auto-reset jika Stockfish hang
+- Smart castling detection — FEN akurat berdasarkan posisi raja & benteng
+- Memory leak fixes — Blob URL cleanup & observer management
+
 ## 📦 Instalasi
 
 1. Buka `chrome://extensions/` di Google Chrome
@@ -37,7 +50,8 @@
 3. Pilih **difficulty level** yang diinginkan
 4. Pilih **play mode** (Hint Only atau Auto Move)
 5. Atur **Human Simulation** jika menggunakan Auto Move
-6. Mulai bermain di chess.com — AI akan menganalisis posisi secara real-time
+6. Atur **Analysis Lines** untuk jumlah kandidat langkah
+7. Mulai bermain di chess.com — AI akan menganalisis posisi secara real-time
 
 ## ⚠️ Disclaimer
 
@@ -49,4 +63,3 @@ Extension ini dibuat untuk **tujuan edukasi dan latihan** saja. Penggunaan di pe
 - **Stockfish.js** (bundled chess engine)
 - **MutationObserver** untuk real-time board tracking
 - **Premium Dark Theme** dengan glassmorphism effects
-# DeepGambit

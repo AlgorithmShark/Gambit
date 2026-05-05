@@ -432,6 +432,17 @@ body {
   font-size: 10px;
   color: var(--text-dim);
   letter-spacing: 0.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.footer-shortcut {
+  color: var(--accent);
+  opacity: 0.6;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.8px;
 }
 
 /* === Scrollbar === */

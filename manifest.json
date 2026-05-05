@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DeepGambit — Chess AI Assistant",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "AI-powered chess assistant for chess.com with adjustable difficulty and human-like play",
   "permissions": [
     "storage",
@@ -49,5 +49,13 @@
         "*://*.chess.com/*"
       ]
     }
-  ]
+  ],
+  "commands": {
+    "toggle-engine": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+G"
+      },
+      "description": "Toggle DeepGambit engine on/off"
+    }
+  }
 }

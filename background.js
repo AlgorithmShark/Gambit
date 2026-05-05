@@ -13,8 +13,18 @@ const DEFAULT_SETTINGS = {
   humanDelayMax: 5000,
   enabled: false,
   showArrows: true,
-  autoRun: false
+  autoRun: false,
+  multiPV: 3
 };
+
+// Helper: broadcast message to all chess.com tabs
+function broadcastToChessTabs(message) {
+  chrome.tabs.query({ url: '*://*.chess.com/*' }, (tabs) => {
+    for (const tab of tabs) {
+      chrome.tabs.sendMessage(tab.id, message).catch(() => { });
+    }
+  });
+}
 
 // Initialize default settings on install
 chrome.runtime.onInstalled.addListener(() => {
@@ -31,19 +41,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     chrome.storage.local.get('settings', (result) => {
       sendResponse(result.settings || DEFAULT_SETTINGS);
     });
-    return true; // async response
+    return true;
   }
 
   if (message.type === 'SAVE_SETTINGS') {
     chrome.storage.local.set({ settings: message.settings }, () => {
-      // Broadcast to all chess.com tabs
-      chrome.tabs.query({ url: '*://*.chess.com/*' }, (tabs) => {
-        tabs.forEach((tab) => {
-          chrome.tabs.sendMessage(tab.id, {
-            type: 'SETTINGS_UPDATED',
-            settings: message.settings
-          }).catch(() => { });
-        });
+      broadcastToChessTabs({
+        type: 'SETTINGS_UPDATED',
+        settings: message.settings
       });
       sendResponse({ success: true });
     });
@@ -52,20 +57,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === 'TOGGLE_ENGINE') {
     chrome.storage.local.get('settings', (result) => {
-      const settings = result.settings || DEFAULT_SETTINGS;
-      settings.enabled = message.enabled;
+      const settings = { ...result.settings || DEFAULT_SETTINGS, enabled: message.enabled };
       chrome.storage.local.set({ settings }, () => {
-        chrome.tabs.query({ url: '*://*.chess.com/*' }, (tabs) => {
-          tabs.forEach((tab) => {
-            chrome.tabs.sendMessage(tab.id, {
-              type: 'SETTINGS_UPDATED',
-              settings
-            }).catch(() => { });
-          });
-        });
+        broadcastToChessTabs({ type: 'SETTINGS_UPDATED', settings });
         sendResponse({ success: true });
       });
     });
     return true;
+  }
+});
+
+// Keyboard shortcut command (Ctrl+Shift+G)
+chrome.commands?.onCommand?.addListener((command) => {
+  if (command === 'toggle-engine') {
+    chrome.storage.local.get('settings', (result) => {
+      const settings = { ...result.settings || DEFAULT_SETTINGS };
+      settings.enabled = !settings.enabled;
+      chrome.storage.local.set({ settings }, () => {
+        broadcastToChessTabs({ type: 'SETTINGS_UPDATED', settings });
+      });
+    });
   }
 });
