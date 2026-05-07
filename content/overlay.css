@@ -104,8 +104,17 @@
 }
 
 @keyframes deepgambit-dot-pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.5; transform: scale(0.8); }
+
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.5;
+    transform: scale(0.8);
+  }
 }
 
 .deepgambit-status-text {
@@ -135,8 +144,15 @@
 }
 
 @keyframes deepgambit-slide-up {
-  from { opacity: 0; transform: translateY(10px); }
-  to { opacity: 1; transform: translateY(0); }
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .deepgambit-eval-header {
@@ -166,8 +182,13 @@
   color: #fff;
 }
 
-.deepgambit-eval-value.positive { color: #4cd964; }
-.deepgambit-eval-value.negative { color: #ff3b30; }
+.deepgambit-eval-value.positive {
+  color: #4cd964;
+}
+
+.deepgambit-eval-value.negative {
+  color: #ff3b30;
+}
 
 .deepgambit-eval-move {
   font-size: 13px;
@@ -195,7 +216,7 @@
   font-size: 11px;
 }
 
-.deepgambit-eval-line + .deepgambit-eval-line {
+.deepgambit-eval-line+.deepgambit-eval-line {
   border-top: 1px solid rgba(255, 255, 255, 0.04);
 }
 
@@ -205,8 +226,13 @@
   font-size: 11px;
 }
 
-.deepgambit-eval-line-score.positive { color: #4cd964; }
-.deepgambit-eval-line-score.negative { color: #ff3b30; }
+.deepgambit-eval-line-score.positive {
+  color: #4cd964;
+}
+
+.deepgambit-eval-line-score.negative {
+  color: #ff3b30;
+}
 
 .deepgambit-eval-line-moves {
   color: rgba(255, 255, 255, 0.5);
@@ -236,8 +262,23 @@
 }
 
 @keyframes deepgambit-notif {
-  0% { opacity: 0; transform: translateY(-10px); }
-  10% { opacity: 1; transform: translateY(0); }
-  80% { opacity: 1; transform: translateY(0); }
-  100% { opacity: 0; transform: translateY(-10px); }
+  0% {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+
+  10% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  80% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  100% {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
 }

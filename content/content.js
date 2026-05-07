@@ -39,10 +39,10 @@
 
   // ─── Difficulty Presets ───
   const PRESETS = {
-    beginner: { depth: 4, skill: 2, moveTime: 500 },
-    intermediate: { depth: 8, skill: 10, moveTime: 1000 },
-    expert: { depth: 14, skill: 17, moveTime: 1500 },
-    extreme: { depth: 22, skill: 20, moveTime: 2000 }
+    beginner: { depth: 6, skill: 5, moveTime: 500 },
+    intermediate: { depth: 10, skill: 10, moveTime: 1000 },
+    expert: { depth: 16, skill: 18, moveTime: 1500 },
+    extreme: { depth: 24, skill: 20, moveTime: 2500 }
   };
 
   // ─── Piece Mapping ───
@@ -70,10 +70,43 @@
   function detectPlayerColor() {
     const board = getBoardElement();
     if (!board) return 'w';
-    // chess.com flips the board via a CSS class or attribute
-    const flipped = board.classList.contains('flipped') ||
-      board.getAttribute('data-flipped') === 'true';
-    return flipped ? 'b' : 'w';
+    
+    // Method 1: Check standard classes and attributes
+    if (board.classList.contains('flipped') || board.getAttribute('data-flipped') === 'true') {
+      return 'b';
+    }
+    
+    let parent = board.parentElement;
+    for (let i = 0; i < 4 && parent; i++) {
+      if (parent.classList.contains('flipped')) return 'b';
+      parent = parent.parentElement;
+    }
+
+    // Method 2: Coordinate check (Visual Y position of Rank 1 vs Rank 8)
+    // This perfectly determines physical board orientation.
+    let top1 = null;
+    let top8 = null;
+
+    for (let i = 1; i <= 8; i++) {
+      if (top1 === null) {
+        const sq1 = board.querySelector(`.square-${i}1`);
+        if (sq1) top1 = sq1.getBoundingClientRect().top;
+      }
+      if (top8 === null) {
+        const sq8 = board.querySelector(`.square-${i}8`);
+        if (sq8) top8 = sq8.getBoundingClientRect().top;
+      }
+    }
+
+    if (top1 !== null && top8 !== null) {
+      if (top1 < top8) {
+        return 'b'; // Rank 1 is visually ABOVE Rank 8, board is flipped
+      } else {
+        return 'w';
+      }
+    }
+
+    return 'w';
   }
 
   function readBoardPieces() {
@@ -123,9 +156,40 @@
   }
 
   function guessSideToMove() {
-    // Count half-moves in the move list. This is 100% stable and prevents FEN toggling.
-    const halfMoves = document.querySelectorAll('wc-move-list .node, vertical-move-list .node, .move-list-container .node, .move-text-component');
+    // 1. Try checking the active clock first (most reliable for live games)
+    const bottomClock = document.querySelector('.clock-bottom');
+    const topClock = document.querySelector('.clock-top');
+    if (bottomClock && topClock) {
+      const bActive = bottomClock.classList.contains('clock-player-turn') || bottomClock.classList.contains('clock-active');
+      const tActive = topClock.classList.contains('clock-player-turn') || topClock.classList.contains('clock-active');
+      if (bActive || tActive) {
+        const pColor = detectPlayerColor();
+        if (bActive) return pColor;
+        if (tActive) return pColor === 'w' ? 'b' : 'w';
+      }
+    }
+
+    // 2. Count half-moves in the move list
+    const halfMoves = document.querySelectorAll(`
+      wc-move-list .node:not(.empty),
+      vertical-move-list .node:not(.empty),
+      .move-list-container .node:not(.empty),
+      .move-text-component:not(.empty),
+      .move-node:not(.empty),
+      wc-move-list [data-ply]
+    `);
+    
     if (halfMoves.length > 0) {
+      let maxPly = -1;
+      for (const el of halfMoves) {
+        if (el.hasAttribute('data-ply')) {
+          const ply = parseInt(el.getAttribute('data-ply'), 10);
+          if (!isNaN(ply)) maxPly = Math.max(maxPly, ply);
+        }
+      }
+      if (maxPly > 0) {
+        return (maxPly % 2 === 0) ? 'w' : 'b';
+      }
       return (halfMoves.length % 2 === 0) ? 'w' : 'b';
     }
 
@@ -448,31 +512,39 @@
     const evtOpts = { bubbles: true, cancelable: true, view: window, pointerId: 1, isPrimary: true };
 
     // Mouse down on source
+    const targetElFrom = document.elementFromPoint(fromX, fromY);
     const downEvt = new PointerEvent('pointerdown', { ...evtOpts, clientX: fromX, clientY: fromY, button: 0 });
-    document.elementFromPoint(fromX, fromY)?.dispatchEvent(downEvt);
+    targetElFrom?.dispatchEvent(downEvt);
+    targetElFrom?.dispatchEvent(new MouseEvent('mousedown', { ...evtOpts, clientX: fromX, clientY: fromY, button: 0 }));
 
     // Animate mouse movement
-    const steps = settings.humanLike ? 8 : 2;
+    const steps = settings.humanLike ? 12 : 2;
     let step = 0;
+    
+    const curveDeviation = (Math.random() - 0.5) * 60; // Max 30px deviation
 
     function doStep() {
       step++;
       const t = step / steps;
-      // Ease-in-out curve
-      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
-      const cx = fromX + (toX - fromX) * ease;
-      const cy = fromY + (toY - fromY) * ease;
+      // Smooth sine easing
+      const ease = Math.sin((t * Math.PI) / 2);
+      
+      const curve = Math.sin(t * Math.PI) * curveDeviation;
+      const cx = fromX + (toX - fromX) * ease + curve;
+      const cy = fromY + (toY - fromY) * ease + curve * 0.5;
 
       const moveEvt = new PointerEvent('pointermove', { ...evtOpts, clientX: cx, clientY: cy, button: 0 });
       document.elementFromPoint(cx, cy)?.dispatchEvent(moveEvt);
 
       if (step < steps) {
-        setTimeout(doStep, settings.humanLike ? 20 + Math.random() * 30 : 5);
+        setTimeout(doStep, settings.humanLike ? 15 + Math.random() * 20 : 5);
       } else {
         // Mouse up on target
         setTimeout(() => {
+          const targetElTo = document.elementFromPoint(toX, toY);
           const upEvt = new PointerEvent('pointerup', { ...evtOpts, clientX: toX, clientY: toY, button: 0 });
-          document.elementFromPoint(toX, toY)?.dispatchEvent(upEvt);
+          targetElTo?.dispatchEvent(upEvt);
+          targetElTo?.dispatchEvent(new MouseEvent('mouseup', { ...evtOpts, clientX: toX, clientY: toY, button: 0 }));
 
           // Handle promotion
           if (moveData.promotion) {
@@ -481,7 +553,7 @@
 
           showNotification('Move played ✓');
           clearHighlights();
-        }, settings.humanLike ? 30 + Math.random() * 50 : 10);
+        }, settings.humanLike ? 20 + Math.random() * 40 : 10);
       }
     }
 
