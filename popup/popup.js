@@ -1,5 +1,7 @@
 /* ============================================
-   DeepGambit — Popup Settings Logic
+   DeepGambit v2.2 — Popup Controller
+   Tabbed settings, live chess.com telemetry,
+   Stockfish 19 controls, and one-click FEN copy.
    ============================================ */
 
 (function () {
@@ -9,105 +11,253 @@
   const $$ = (sel) => document.querySelectorAll(sel);
 
   let settings = {};
+  let activeChessTabId = null;
+  let tabConnected = false;
+  let lastTabStatus = null;
 
-  // ─── Load Settings ───
+  // ─── Tabs ───
+  function initTabs() {
+    $$('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.tab;
+        $$('.tab-btn').forEach(b => {
+          const isActive = b.dataset.tab === target;
+          b.classList.toggle('active', isActive);
+          b.setAttribute('aria-selected', String(isActive));
+        });
+        $('#tab-play').classList.toggle('hidden', target !== 'play');
+        $('#tab-engine').classList.toggle('hidden', target !== 'engine');
+      });
+    });
+  }
+
+  // ─── Load Settings & Probe Active Tab ───
   function loadSettings() {
     chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (res) => {
       if (chrome.runtime.lastError) {
-        updateStatusBar(false);
+        renderStatusDisconnected('Background service unavailable');
         return;
       }
       settings = res || {};
       applyToUI();
-      updateStatusBar(true);
+      probeActiveTab();
     });
+  }
+
+  function probeActiveTab() {
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs?.[0];
+      const url = tab?.url || '';
+      const isChess = /^https?:\/\/([^/]+\.)?chess\.com(\/|$)/i.test(url);
+
+      if (!tab || !isChess) {
+        activeChessTabId = null;
+        tabConnected = false;
+        renderStatusDisconnected('Open chess.com to connect');
+        return;
+      }
+
+      activeChessTabId = tab.id;
+      chrome.tabs.sendMessage(tab.id, { type: 'GET_STATUS' }, (status) => {
+        if (chrome.runtime.lastError || !status?.connected) {
+          tabConnected = false;
+          renderStatusDisconnected('Reload chess.com tab to connect', true);
+          return;
+        }
+        tabConnected = true;
+        lastTabStatus = status;
+        renderStatusConnected(status);
+      });
+    });
+  }
+
+  function renderStatusDisconnected(message, isReloadHint = false) {
+    const card = $('#status-bar');
+    const text = $('#status-text');
+    const evalEl = $('#status-eval');
+    const barWrap = $('#eval-bar-wrap');
+    const meta = $('#status-meta');
+    const actionBtn = $('#status-action-btn');
+    const fenBtn = $('#copy-fen-btn');
+
+    card.classList.remove('active', 'connected');
+    text.textContent = message;
+    evalEl.classList.add('hidden');
+    barWrap.classList.add('hidden');
+    meta.classList.add('hidden');
+    fenBtn.classList.add('hidden');
+
+    actionBtn.classList.remove('hidden');
+    if (isReloadHint && activeChessTabId !== null) {
+      actionBtn.textContent = 'Reload tab';
+      actionBtn.dataset.action = 'reload';
+    } else {
+      actionBtn.textContent = 'Open chess.com';
+      actionBtn.dataset.action = 'open';
+    }
+  }
+
+  function renderStatusConnected(status) {
+    const card = $('#status-bar');
+    const text = $('#status-text');
+    const evalEl = $('#status-eval');
+    const barWrap = $('#eval-bar-wrap');
+    const barFill = $('#mini-eval-fill');
+    const meta = $('#status-meta');
+    const actionBtn = $('#status-action-btn');
+    const fenBtn = $('#copy-fen-btn');
+
+    card.classList.add('connected');
+    card.classList.toggle('active', Boolean(settings.enabled));
+
+    if (!settings.enabled) {
+      text.textContent = 'Connected · Engine off';
+    } else if (!status.engineReady) {
+      text.textContent = 'Loading Stockfish 19…';
+    } else if (!status.hasBoard) {
+      text.textContent = 'Connected · Waiting for board';
+    } else {
+      const sideLabel = status.playerColor === 'b' ? 'Black' : 'White';
+      text.textContent = `${status.statusText || 'Watching'} · ${sideLabel}`;
+    }
+
+    if (status.hasBoard && settings.enabled) {
+      evalEl.textContent = status.depth > 0 ? `${status.evalText} (D${status.depth})` : status.evalText;
+      evalEl.classList.remove('hidden');
+      barWrap.classList.remove('hidden');
+      barFill.style.width = `${typeof status.whitePct === 'number' ? status.whitePct : 50}%`;
+    } else {
+      evalEl.classList.add('hidden');
+      barWrap.classList.add('hidden');
+    }
+
+    const metaParts = [];
+    if (status.engineInfo?.shortLabel) metaParts.push(status.engineInfo.shortLabel);
+    if (status.opening?.name) metaParts.push(`${status.opening.eco} ${status.opening.name}`);
+    if (status.hasBoard && status.material?.label) metaParts.push(status.material.label);
+
+    if (metaParts.length > 0) {
+      meta.textContent = metaParts.join(' · ');
+      meta.classList.remove('hidden');
+    } else {
+      meta.classList.add('hidden');
+    }
+
+    actionBtn.textContent = 'Analyze';
+    actionBtn.dataset.action = 'analyze';
+    actionBtn.classList.toggle('hidden', !status.hasBoard);
+    fenBtn.classList.toggle('hidden', !status.hasBoard);
   }
 
   // ─── Apply Settings to UI ───
   function applyToUI() {
-    // Power button
-    $('#power-btn').classList.toggle('active', settings.enabled);
+    $('#power-btn').classList.toggle('active', Boolean(settings.enabled));
 
-    // Difficulty
     $$('.diff-btn').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.level === settings.difficulty);
     });
     $('#custom-settings').classList.toggle('hidden', settings.difficulty !== 'custom');
 
-    // Custom sliders
-    if (settings.customDepth) {
-      $('#custom-depth').value = settings.customDepth;
-      $('#depth-val').textContent = settings.customDepth;
-    }
-    if (settings.customSkill !== undefined) {
-      $('#custom-skill').value = settings.customSkill;
-      $('#skill-val').textContent = settings.customSkill;
-    }
+    const depth = settings.customDepth ?? 14;
+    $('#custom-depth').value = depth;
+    $('#depth-val').textContent = depth;
 
-    // Play mode
+    const skill = settings.customSkill ?? 10;
+    $('#custom-skill').value = skill;
+    $('#skill-val').textContent = skill;
+
+    const engineType = settings.engineType || 'auto';
+    $('#engine-type').value = engineType;
+
+    const maxCores = Math.max(1, Math.min(8, navigator.hardwareConcurrency || 4));
+    const threadsSlider = $('#threads-slider');
+    threadsSlider.max = String(maxCores);
+    const threads = Math.min(maxCores, settings.threads ?? Math.min(4, maxCores));
+    threadsSlider.value = threads;
+    $('#threads-val').textContent = threads;
+    $('#threads-group').classList.toggle('hidden', engineType === 'sf19-st' || engineType === 'sf19-asm');
+
+    const hashSize = settings.hashSize ?? 32;
+    $$('.hash-btn').forEach(btn => {
+      btn.classList.toggle('active', parseInt(btn.dataset.hash, 10) === hashSize);
+    });
+
     $$('.mode-btn').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.mode === settings.playMode);
     });
 
-    // Human simulation
-    $('#human-toggle').checked = settings.humanLike !== false;
-    $('#delay-settings').classList.toggle('hidden', !settings.humanLike);
+    const humanOn = settings.humanLike !== false;
+    $('#human-toggle').checked = humanOn;
+    $('#delay-settings').classList.toggle('hidden', !humanOn);
 
-    if (settings.humanDelayMin) {
-      $('#delay-min').value = settings.humanDelayMin;
-      $('#delay-min-val').textContent = (settings.humanDelayMin / 1000).toFixed(1) + 's';
-    }
-    if (settings.humanDelayMax) {
-      $('#delay-max').value = settings.humanDelayMax;
-      $('#delay-max-val').textContent = (settings.humanDelayMax / 1000).toFixed(1) + 's';
-    }
+    const minDelay = settings.humanDelayMin ?? 1000;
+    $('#delay-min').value = minDelay;
+    $('#delay-min-val').textContent = (minDelay / 1000).toFixed(1) + 's';
 
-    // Arrows
+    const maxDelay = settings.humanDelayMax ?? 4500;
+    $('#delay-max').value = maxDelay;
+    $('#delay-max-val').textContent = (maxDelay / 1000).toFixed(1) + 's';
+
     $('#arrows-toggle').checked = settings.showArrows !== false;
+    $('#multi-arrows-toggle').checked = settings.showMultiArrows !== false;
+    $('#live-analysis-toggle').checked = settings.liveAnalysis !== false;
+    $('#eval-bar-toggle').checked = settings.showEvalBar !== false;
+    $('#move-quality-toggle').checked = settings.showMoveQuality !== false;
 
-    // MultiPV
-    if (settings.multiPV) {
-      $('#multipv-slider').value = settings.multiPV;
-      $('#multipv-val').textContent = settings.multiPV;
-    }
+    const multiPV = settings.multiPV ?? 3;
+    $('#multipv-slider').value = multiPV;
+    $('#multipv-val').textContent = multiPV;
   }
 
   // ─── Save Settings ───
   function save() {
-    chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings });
+    chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings }, () => {
+      if (tabConnected && lastTabStatus) {
+        renderStatusConnected(lastTabStatus);
+      }
+    });
   }
 
-  // Debounced save for slider drags (prevents excessive writes)
   let saveTimer = null;
   function debouncedSave() {
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(save, 300);
-  }
-
-  // ─── Status Bar ───
-  function updateStatusBar(connected) {
-    const bar = $('#status-bar');
-    const text = $('#status-text');
-    if (connected) {
-      bar.classList.add('active');
-      text.textContent = settings.enabled ? 'Engine Active' : 'Engine Ready — Click power to start';
-    } else {
-      bar.classList.remove('active');
-      text.textContent = 'Open chess.com to connect';
-    }
+    saveTimer = setTimeout(save, 220);
   }
 
   // ─── Event Listeners ───
-
-  // Power button
   $('#power-btn').addEventListener('click', () => {
     settings.enabled = !settings.enabled;
     $('#power-btn').classList.toggle('active', settings.enabled);
     save();
-    updateStatusBar(true);
+    setTimeout(probeActiveTab, 250);
   });
 
-  // Difficulty buttons
+  $('#status-action-btn').addEventListener('click', (e) => {
+    const action = e.currentTarget.dataset.action;
+    if (action === 'open') {
+      chrome.tabs.create({ url: 'https://www.chess.com/play' });
+    } else if (action === 'reload' && activeChessTabId !== null) {
+      chrome.tabs.reload(activeChessTabId);
+      window.close();
+    } else if (action === 'analyze') {
+      settings.enabled = true;
+      $('#power-btn').classList.add('active');
+      chrome.runtime.sendMessage({ type: 'ANALYZE_NOW' });
+      setTimeout(probeActiveTab, 350);
+    }
+  });
+
+  $('#copy-fen-btn').addEventListener('click', () => {
+    if (activeChessTabId === null) return;
+    const btn = $('#copy-fen-btn');
+    chrome.tabs.sendMessage(activeChessTabId, { type: 'COPY_FEN' }, (res) => {
+      if (chrome.runtime.lastError || !res?.fen) return;
+      try { navigator.clipboard?.writeText(res.fen); } catch (_) {}
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.textContent = 'Copy FEN'; }, 1400);
+    });
+  });
+
   $$('.diff-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       settings.difficulty = btn.dataset.level;
@@ -118,21 +268,43 @@
     });
   });
 
-  // Custom depth slider
   $('#custom-depth').addEventListener('input', (e) => {
-    settings.customDepth = parseInt(e.target.value);
+    settings.customDepth = parseInt(e.target.value, 10);
     $('#depth-val').textContent = settings.customDepth;
     debouncedSave();
   });
 
-  // Custom skill slider
   $('#custom-skill').addEventListener('input', (e) => {
-    settings.customSkill = parseInt(e.target.value);
+    settings.customSkill = parseInt(e.target.value, 10);
     $('#skill-val').textContent = settings.customSkill;
     debouncedSave();
   });
 
-  // Play mode buttons
+  $('#engine-type').addEventListener('change', (e) => {
+    settings.engineType = e.target.value;
+    $('#threads-group').classList.toggle(
+      'hidden',
+      settings.engineType === 'sf19-st' || settings.engineType === 'sf19-asm'
+    );
+    save();
+    setTimeout(probeActiveTab, 500);
+  });
+
+  $('#threads-slider').addEventListener('input', (e) => {
+    settings.threads = parseInt(e.target.value, 10);
+    $('#threads-val').textContent = settings.threads;
+    debouncedSave();
+  });
+
+  $$('.hash-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      settings.hashSize = parseInt(btn.dataset.hash, 10);
+      $$('.hash-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      save();
+    });
+  });
+
   $$('.mode-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       settings.playMode = btn.dataset.mode;
@@ -142,18 +314,47 @@
     });
   });
 
-  // Human toggle
+  $('#arrows-toggle').addEventListener('change', (e) => {
+    settings.showArrows = e.target.checked;
+    save();
+  });
+
+  $('#multi-arrows-toggle').addEventListener('change', (e) => {
+    settings.showMultiArrows = e.target.checked;
+    save();
+  });
+
+  $('#live-analysis-toggle').addEventListener('change', (e) => {
+    settings.liveAnalysis = e.target.checked;
+    save();
+  });
+
+  $('#eval-bar-toggle').addEventListener('change', (e) => {
+    settings.showEvalBar = e.target.checked;
+    save();
+  });
+
+  $('#move-quality-toggle').addEventListener('change', (e) => {
+    settings.showMoveQuality = e.target.checked;
+    save();
+  });
+
+  $('#multipv-slider').addEventListener('input', (e) => {
+    settings.multiPV = parseInt(e.target.value, 10);
+    $('#multipv-val').textContent = settings.multiPV;
+    debouncedSave();
+  });
+
   $('#human-toggle').addEventListener('change', (e) => {
     settings.humanLike = e.target.checked;
     $('#delay-settings').classList.toggle('hidden', !settings.humanLike);
     save();
   });
 
-  // Delay sliders
   $('#delay-min').addEventListener('input', (e) => {
-    settings.humanDelayMin = parseInt(e.target.value);
+    settings.humanDelayMin = parseInt(e.target.value, 10);
     $('#delay-min-val').textContent = (settings.humanDelayMin / 1000).toFixed(1) + 's';
-    if (settings.humanDelayMax < settings.humanDelayMin) {
+    if ((settings.humanDelayMax ?? 4500) < settings.humanDelayMin) {
       settings.humanDelayMax = settings.humanDelayMin;
       $('#delay-max').value = settings.humanDelayMax;
       $('#delay-max-val').textContent = (settings.humanDelayMax / 1000).toFixed(1) + 's';
@@ -162,9 +363,9 @@
   });
 
   $('#delay-max').addEventListener('input', (e) => {
-    settings.humanDelayMax = parseInt(e.target.value);
+    settings.humanDelayMax = parseInt(e.target.value, 10);
     $('#delay-max-val').textContent = (settings.humanDelayMax / 1000).toFixed(1) + 's';
-    if (settings.humanDelayMin > settings.humanDelayMax) {
+    if ((settings.humanDelayMin ?? 1000) > settings.humanDelayMax) {
       settings.humanDelayMin = settings.humanDelayMax;
       $('#delay-min').value = settings.humanDelayMin;
       $('#delay-min-val').textContent = (settings.humanDelayMin / 1000).toFixed(1) + 's';
@@ -172,19 +373,7 @@
     debouncedSave();
   });
 
-  // Arrows toggle
-  $('#arrows-toggle').addEventListener('change', (e) => {
-    settings.showArrows = e.target.checked;
-    save();
-  });
-
-  // MultiPV slider
-  $('#multipv-slider').addEventListener('input', (e) => {
-    settings.multiPV = parseInt(e.target.value);
-    $('#multipv-val').textContent = settings.multiPV;
-    debouncedSave();
-  });
-
   // ─── Init ───
+  initTabs();
   loadSettings();
 })();

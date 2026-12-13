@@ -1,58 +1,134 @@
 /* ============================================
-   DeepGambit — Content Script for chess.com
-   Reads board state, communicates with Stockfish,
-   highlights best moves or auto-plays them.
+   DeepGambit v2.2 — Content Script for chess.com
+   Uses shared DeepGambitCore + Stockfish 19 NNUE
+   Offscreen host, ECO opening recognition, move
+   quality classification, eval history sparkline,
+   SAN MultiPV arrows, and tournament-slate HUD.
    ============================================ */
 
 (function () {
   'use strict';
 
-  // ─── State ───
+  if (window.__deepGambitLoaded) return;
+  window.__deepGambitLoaded = true;
+
+  const Core = window.DeepGambitCore;
+  if (!Core) {
+    console.error('[DeepGambit] DeepGambitCore module missing');
+    return;
+  }
+
+  // ─── Settings & Defaults ───
   let settings = {
     difficulty: 'intermediate',
-    customDepth: 10, customSkill: 10,
-    playMode: 'hint', humanLike: true,
-    humanDelayMin: 1000, humanDelayMax: 5000,
-    enabled: false, showArrows: true, autoRun: false,
+    customDepth: 14,
+    customSkill: 10,
+    engineType: 'auto',
+    threads: 4,
+    hashSize: 32,
+    playMode: 'hint',
+    humanLike: true,
+    humanDelayMin: 1000,
+    humanDelayMax: 4500,
+    enabled: false,
+    showArrows: true,
+    showMultiArrows: true,
+    showEvalBar: true,
+    showMoveQuality: true,
+    liveAnalysis: true,
     multiPV: 3
   };
-  let engine = null;
+
+  // ─── Difficulty Presets (Stockfish 19 NNUE calibrated) ───
+  const PRESETS = {
+    beginner:     { depth: 8,  skill: 2,  limitStrength: true,  elo: 1320, moveTime: 350  },
+    intermediate: { depth: 12, skill: 10, limitStrength: true,  elo: 1650, moveTime: 800  },
+    expert:       { depth: 18, skill: 18, limitStrength: true,  elo: 2300, moveTime: 1400 },
+    extreme:      { depth: 24, skill: 20, limitStrength: false, elo: 3190, moveTime: 2400 }
+  };
+
+  // Restrained tournament-board arrow palette
+  const ARROW_PALETTE = [
+    { stroke: 'rgba(111, 163, 94, 0.90)', width: 14 }, // #1 board green
+    { stroke: 'rgba(110, 158, 198, 0.65)', width: 11 }, // #2 slate blue
+    { stroke: 'rgba(212, 162, 76, 0.54)',  width: 9  }, // #3 muted ochre
+    { stroke: 'rgba(164, 146, 196, 0.44)', width: 8  }, // #4 muted plum
+    { stroke: 'rgba(160, 158, 148, 0.38)', width: 7  }  // #5 warm grey
+  ];
+  const THREAT_ARROW_STYLE = { stroke: 'rgba(201, 91, 91, 0.78)', width: 12 };
+
+  // ─── Runtime State ───
+  let enginePort = null;
   let engineReady = false;
-  let analyzing = false;
+  let engineBusy = false;
+  let stoppingSearch = false;
+  let engineTimeout = null;
+  let recoveryTimeout = null;
+  let reconnectTimer = null;
+  let lastSentSkill = null;
+  let lastSentLimit = null;
+  let lastSentElo = null;
+  let lastSentMultiPV = null;
+
+  let activeEngineInfo = {
+    engineId: null,
+    shortLabel: 'SF19',
+    idName: 'Stockfish 19',
+    threads: 1,
+    hash: 32,
+    multiThread: false,
+    maxThreads: 4
+  };
+  let currentNpsText = '';
+
+  let activeAnalysis = null;
+  let queuedAnalysis = null;
+  let analysisGeneration = 0;
+
   let lastAnalyzedFen = '';
   let lastBoardState = '';
+  let prevGrid = null;
   let cachedSide = 'w';
+  let enPassantSquare = '-';
+  let castlingLost = { K: false, Q: false, k: false, q: false };
   let playerColor = 'w';
+
+  // Live chess telemetry
+  let currentOpening = null;
+  let currentMaterial = { white: 39, black: 39, diff: 0, label: 'Even' };
+  let lastEvalWhiteCp = null;
+  let lastMoverColor = null;
+  let lastMoveQuality = null;
+  let evalHistory = [50];
+
   let boardObserver = null;
-  let navObserverRef = null;
-  let statusEl = null;
-  let evalBarEl = null;
-  let engineTimeout = null;
-  let workerBlobUrl = null;
+  let watchdogInterval = null;
   let cachedBoardEl = null;
   let cachedBoardTs = 0;
+  let checkDebounce = null;
+  let bookMoveTimer = null;
+  let autoMoveTimer = null;
+  let retryWatchTimer = null;
+
   let currentMultiPV = [];
   let currentDepth = 0;
+  let currentEvalDisplay = '0.0';
+  let currentWhitePct = 50;
+  let currentBestUci = null;
+  let currentIsThreat = false;
+  let currentStatusText = 'Off';
+  let currentStatusState = 'inactive';
 
-  const ENGINE_TIMEOUT_MS = 15000;
-  const BOARD_CACHE_TTL = 2000;
+  // HUD
+  let hudEl = null;
+  let hudCollapsed = false;
 
-  // ─── Difficulty Presets ───
-  const PRESETS = {
-    beginner: { depth: 6, skill: 5, moveTime: 500 },
-    intermediate: { depth: 10, skill: 10, moveTime: 1000 },
-    expert: { depth: 16, skill: 18, moveTime: 1500 },
-    extreme: { depth: 24, skill: 20, moveTime: 2500 }
-  };
-
-  // ─── Piece Mapping ───
-  const PIECE_MAP = {
-    'wp': 'P', 'wn': 'N', 'wb': 'B', 'wr': 'R', 'wq': 'Q', 'wk': 'K',
-    'bp': 'p', 'bn': 'n', 'bb': 'b', 'br': 'r', 'bq': 'q', 'bk': 'k'
-  };
+  const ENGINE_TIMEOUT_MS = 16000;
+  const BOARD_CACHE_TTL = 1500;
+  const HUD_POS_KEY = 'deepgambit_hud_pos_v2';
 
   // ═══════════════════════════════════════════
-  //  BOARD READER — Parse chess.com DOM to FEN
+  //  BOARD READER — Parse chess.com DOM
   // ═══════════════════════════════════════════
 
   function getBoardElement() {
@@ -60,7 +136,8 @@
     if (cachedBoardEl && (now - cachedBoardTs) < BOARD_CACHE_TTL && cachedBoardEl.isConnected) {
       return cachedBoardEl;
     }
-    cachedBoardEl = document.querySelector('wc-chess-board') ||
+    cachedBoardEl =
+      document.querySelector('wc-chess-board') ||
       document.querySelector('chess-board') ||
       document.querySelector('.board');
     cachedBoardTs = now;
@@ -70,39 +147,55 @@
   function detectPlayerColor() {
     const board = getBoardElement();
     if (!board) return 'w';
-    
-    // Method 1: Check standard classes and attributes
-    if (board.classList.contains('flipped') || board.getAttribute('data-flipped') === 'true') {
+
+    if (
+      board.classList.contains('flipped') ||
+      board.getAttribute('data-flipped') === 'true' ||
+      board.flipped === true
+    ) {
       return 'b';
     }
-    
+
     let parent = board.parentElement;
     for (let i = 0; i < 4 && parent; i++) {
       if (parent.classList.contains('flipped')) return 'b';
       parent = parent.parentElement;
     }
 
-    // Method 2: Coordinate check (Visual Y position of Rank 1 vs Rank 8)
-    // This perfectly determines physical board orientation.
-    let top1 = null;
-    let top8 = null;
-
-    for (let i = 1; i <= 8; i++) {
-      if (top1 === null) {
-        const sq1 = board.querySelector(`.square-${i}1`);
-        if (sq1) top1 = sq1.getBoundingClientRect().top;
+    const coordTexts = board.querySelectorAll('svg.coordinates text, .coordinates text');
+    if (coordTexts.length > 0) {
+      let top1 = null;
+      let top8 = null;
+      for (const t of coordTexts) {
+        const val = t.textContent?.trim();
+        if (val === '1') top1 = t.getBoundingClientRect().top;
+        else if (val === '8') top8 = t.getBoundingClientRect().top;
       }
-      if (top8 === null) {
-        const sq8 = board.querySelector(`.square-${i}8`);
-        if (sq8) top8 = sq8.getBoundingClientRect().top;
+      if (top1 !== null && top8 !== null && top1 !== top8) {
+        return top1 < top8 ? 'b' : 'w';
       }
     }
 
-    if (top1 !== null && top8 !== null) {
-      if (top1 < top8) {
-        return 'b'; // Rank 1 is visually ABOVE Rank 8, board is flipped
-      } else {
-        return 'w';
+    // Fallback: compare physical Y position of any two pieces on different ranks
+    const pieces = board.querySelectorAll('.piece');
+    let sampleA = null;
+    for (const el of pieces) {
+      let rank = -1;
+      for (const cls of el.classList) {
+        if (cls.length === 9 && cls.startsWith('square-')) {
+          const r = cls.charCodeAt(8) - 48;
+          if (r >= 1 && r <= 8) { rank = r; break; }
+        }
+      }
+      if (rank === -1) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top === 0 && rect.height === 0) continue;
+      if (!sampleA) {
+        sampleA = { rank, top: rect.top };
+      } else if (sampleA.rank !== rank && Math.abs(sampleA.top - rect.top) > 5) {
+        const higherRankIsHigherOnScreen =
+          (rank > sampleA.rank) ? (rect.top < sampleA.top) : (sampleA.top < rect.top);
+        return higherRankIsHigherOnScreen ? 'w' : 'b';
       }
     }
 
@@ -113,17 +206,17 @@
     const board = getBoardElement();
     if (!board) return null;
 
-    // 8x8 grid, row 0 = rank 8, row 7 = rank 1
     const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
     const pieces = board.querySelectorAll('.piece');
+    if (pieces.length === 0) return null;
 
     for (const el of pieces) {
       let pieceCode = null;
       let sq = null;
       for (const cls of el.classList) {
-        if (!pieceCode && PIECE_MAP[cls]) {
-          pieceCode = PIECE_MAP[cls];
-        } else if (!sq && cls.length === 9 && cls.charCodeAt(0) === 115 /* s */ && cls.startsWith('square-')) {
+        if (!pieceCode && Core.PIECE_MAP[cls]) {
+          pieceCode = Core.PIECE_MAP[cls];
+        } else if (!sq && cls.length === 9 && cls.charCodeAt(0) === 115 && cls.startsWith('square-')) {
           const f = cls.charCodeAt(7) - 48;
           const r = cls.charCodeAt(8) - 48;
           if (f >= 1 && f <= 8 && r >= 1 && r <= 8) {
@@ -140,470 +233,726 @@
     return grid;
   }
 
-  function gridToFen(grid) {
-    if (!grid) return null;
-    const rows = grid.map(row => {
-      let fen = '';
-      let empty = 0;
-      row.forEach(cell => {
-        if (!cell) { empty++; }
-        else { if (empty) { fen += empty; empty = 0; } fen += cell; }
-      });
-      if (empty) fen += empty;
-      return fen;
-    });
-    return rows.join('/');
+  function guessSideFromLastMoveHighlight(grid) {
+    const board = getBoardElement();
+    if (!board || !grid) return null;
+
+    const highlights = board.querySelectorAll('.highlight:not(.deepgambit-highlight)');
+    const squares = [];
+    for (const el of highlights) {
+      for (const cls of el.classList) {
+        if (cls.length === 9 && cls.startsWith('square-')) {
+          const f = cls.charCodeAt(7) - 48;
+          const r = cls.charCodeAt(8) - 48;
+          if (f >= 1 && f <= 8 && r >= 1 && r <= 8) {
+            squares.push({ row: 8 - r, col: f - 1 });
+          }
+        }
+      }
+    }
+
+    if (squares.length === 2) {
+      const p0 = grid[squares[0].row][squares[0].col];
+      const p1 = grid[squares[1].row][squares[1].col];
+      if (p0 && !p1) return Core.pieceColor(p0) === 'w' ? 'b' : 'w';
+      if (p1 && !p0) return Core.pieceColor(p1) === 'w' ? 'b' : 'w';
+    }
+    return null;
   }
 
-  function guessSideToMove() {
-    // 1. Try checking the active clock first (most reliable for live games)
+  function guessSideToMove(grid, transition) {
     const bottomClock = document.querySelector('.clock-bottom');
     const topClock = document.querySelector('.clock-top');
     if (bottomClock && topClock) {
-      const bActive = bottomClock.classList.contains('clock-player-turn') || bottomClock.classList.contains('clock-active');
-      const tActive = topClock.classList.contains('clock-player-turn') || topClock.classList.contains('clock-active');
-      if (bActive || tActive) {
+      const isActive = (el) =>
+        el.classList.contains('clock-player-turn') ||
+        el.classList.contains('clock-active') ||
+        el.classList.contains('clock-running');
+      const bActive = isActive(bottomClock);
+      const tActive = isActive(topClock);
+      if (bActive !== tActive) {
         const pColor = detectPlayerColor();
-        if (bActive) return pColor;
-        if (tActive) return pColor === 'w' ? 'b' : 'w';
+        return bActive ? pColor : (pColor === 'w' ? 'b' : 'w');
       }
     }
 
-    // 2. Count half-moves in the move list
-    const halfMoves = document.querySelectorAll(`
-      wc-move-list .node:not(.empty),
-      vertical-move-list .node:not(.empty),
-      .move-list-container .node:not(.empty),
-      .move-text-component:not(.empty),
-      .move-node:not(.empty),
-      wc-move-list [data-ply]
-    `);
-    
-    if (halfMoves.length > 0) {
-      let maxPly = -1;
-      for (const el of halfMoves) {
-        if (el.hasAttribute('data-ply')) {
-          const ply = parseInt(el.getAttribute('data-ply'), 10);
-          if (!isNaN(ply)) maxPly = Math.max(maxPly, ply);
-        }
-      }
-      if (maxPly > 0) {
-        return (maxPly % 2 === 0) ? 'w' : 'b';
-      }
-      return (halfMoves.length % 2 === 0) ? 'w' : 'b';
+    if (transition && transition.moverColor && !transition.isJump) {
+      return transition.moverColor === 'w' ? 'b' : 'w';
     }
 
-    return 'w'; // default, white moves first at the start of the game
+    const fromHighlight = guessSideFromLastMoveHighlight(grid);
+    if (fromHighlight) return fromHighlight;
+
+    const selectedNode = document.querySelector(
+      'wc-move-list .selected[data-ply], vertical-move-list .selected[data-ply], .node.selected[data-ply], [data-ply].selected'
+    );
+    if (selectedNode) {
+      const ply = parseInt(selectedNode.getAttribute('data-ply'), 10);
+      if (!isNaN(ply)) return (ply % 2 === 0) ? 'w' : 'b';
+    }
+
+    const plyNodes = document.querySelectorAll('[data-ply]');
+    if (plyNodes.length > 0) {
+      let maxPly = 0;
+      for (const el of plyNodes) {
+        const ply = parseInt(el.getAttribute('data-ply'), 10);
+        if (!isNaN(ply) && ply > maxPly) maxPly = ply;
+      }
+      if (maxPly > 0) return (maxPly % 2 === 0) ? 'w' : 'b';
+    }
+
+    if (grid && Core.gridToFen(grid) === Core.STARTING_PLACEMENT) return 'w';
+    return cachedSide || 'w';
   }
 
-  function detectCastlingRights(grid) {
-    let c = '';
-    if (grid[7][4] === 'K') {
-      if (grid[7][7] === 'R') c += 'K';
-      if (grid[7][0] === 'R') c += 'Q';
-    }
-    if (grid[0][4] === 'k') {
-      if (grid[0][7] === 'r') c += 'k';
-      if (grid[0][0] === 'r') c += 'q';
-    }
-    return c || '-';
-  }
-
-  function getCurrentFen() {
-    const grid = readBoardPieces();
-    if (!grid) return null;
-    const piecePlacement = gridToFen(grid);
-    const side = guessSideToMove();
-    const castling = detectCastlingRights(grid);
-    return `${piecePlacement} ${side} ${castling} - 0 1`;
+  function resetGameTelemetry() {
+    castlingLost = { K: false, Q: false, k: false, q: false };
+    enPassantSquare = '-';
+    currentOpening = null;
+    lastEvalWhiteCp = null;
+    lastMoverColor = null;
+    lastMoveQuality = null;
+    evalHistory = [50];
   }
 
   // ═══════════════════════════════════════════
-  //  STOCKFISH ENGINE BRIDGE
+  //  STOCKFISH 19 OFFSCREEN ENGINE BRIDGE
   // ═══════════════════════════════════════════
 
-  function initEngine() {
+  function sendEngineCmd(cmd) {
+    if (!enginePort) return;
     try {
-      const stockfishUrl = chrome.runtime.getURL('engine/stockfish.js');
-      const workerCode = `try { importScripts('${stockfishUrl}'); } catch(e) { console.error('[Worker]', e); }`;
-      const blob = new Blob([workerCode], { type: 'application/javascript' });
-      workerBlobUrl = URL.createObjectURL(blob);
-
-      engine = new Worker(workerBlobUrl);
-
-      engine.onmessage = function (e) {
-        const line = typeof e.data === 'string' ? e.data : e.data?.data || '';
-        handleEngineMessage(line);
-      };
-
-      engine.onerror = function (err) {
-        console.error('[DeepGambit] Engine error:', err.message);
-        updateStatus('Engine Error', 'inactive');
-      };
-
-      engine.postMessage('uci');
-      updateStatus('Loading Engine...', 'thinking');
+      enginePort.postMessage({ type: 'ENGINE_CMD', cmd });
     } catch (err) {
-      console.error('[DeepGambit] Failed to init engine:', err);
-      updateStatus('Engine Failed', 'inactive');
+      console.warn('[DeepGambit] Port send failed, reconnecting:', err);
+      initEngine(false);
     }
   }
 
-  function destroyEngine() {
-    clearEngineTimeout();
-    if (engine) { engine.terminate(); engine = null; }
-    if (workerBlobUrl) { URL.revokeObjectURL(workerBlobUrl); workerBlobUrl = null; }
+  function resetEngineOptionCaches() {
+    lastSentSkill = null;
+    lastSentLimit = null;
+    lastSentElo = null;
+    lastSentMultiPV = null;
+  }
+
+  function initEngine(forceRestart = false) {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    clearEngineTimers();
+    cancelPendingMoves();
+
     engineReady = false;
-    analyzing = false;
+    engineBusy = false;
+    stoppingSearch = false;
+    activeAnalysis = null;
+    queuedAnalysis = null;
+    resetEngineOptionCaches();
+
+    if (!enginePort) {
+      try {
+        enginePort = chrome.runtime.connect({ name: 'deepgambit-engine' });
+      } catch (err) {
+        console.error('[DeepGambit] Failed to connect engine port:', err);
+        updateStatus('Engine error', 'inactive');
+        return;
+      }
+
+      enginePort.onMessage.addListener((msg) => {
+        if (!msg || !msg.type) return;
+
+        if (msg.type === 'ENGINE_READY') {
+          activeEngineInfo = {
+            engineId: msg.engineId,
+            shortLabel: msg.shortLabel || 'SF19',
+            idName: msg.idName || msg.label || 'Stockfish 19',
+            threads: msg.threads || 1,
+            hash: msg.hash || 32,
+            multiThread: Boolean(msg.multiThread),
+            maxThreads: msg.maxThreads || 4
+          };
+          engineReady = true;
+          resetEngineOptionCaches();
+          renderHudEngineBadge();
+          updateStatus(settings.enabled ? 'Watching' : 'Off', settings.enabled ? 'active' : 'inactive');
+          if (settings.enabled) startWatching();
+          return;
+        }
+
+        if (msg.type === 'ENGINE_ERROR') {
+          console.error('[DeepGambit] Engine error:', msg.error);
+          engineReady = false;
+          engineBusy = false;
+          updateStatus('Engine error', 'inactive');
+          return;
+        }
+
+        if (msg.type === 'UCI_LINE') {
+          handleEngineMessage(msg.line);
+        }
+      });
+
+      enginePort.onDisconnect.addListener(() => {
+        enginePort = null;
+        engineReady = false;
+        engineBusy = false;
+        stoppingSearch = false;
+        activeAnalysis = null;
+        queuedAnalysis = null;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          initEngine(false);
+        }, 600);
+      });
+    }
+
+    updateStatus('Loading SF19…', 'thinking');
+    try {
+      enginePort.postMessage({
+        type: 'ENGINE_INIT',
+        engineId: settings.engineType || 'auto',
+        threads: settings.threads || 4,
+        hash: settings.hashSize || 32,
+        forceRestart
+      });
+    } catch (err) {
+      console.error('[DeepGambit] Failed to request engine init:', err);
+      enginePort = null;
+      updateStatus('Engine error', 'inactive');
+    }
+  }
+
+  function clearEngineTimers() {
+    if (engineTimeout) { clearTimeout(engineTimeout); engineTimeout = null; }
+    if (recoveryTimeout) { clearTimeout(recoveryTimeout); recoveryTimeout = null; }
+  }
+
+  function cancelPendingMoves() {
+    if (bookMoveTimer) { clearTimeout(bookMoveTimer); bookMoveTimer = null; }
+    if (autoMoveTimer) { clearTimeout(autoMoveTimer); autoMoveTimer = null; }
   }
 
   function setEngineTimeout() {
-    clearEngineTimeout();
+    clearEngineTimers();
     engineTimeout = setTimeout(() => {
-      if (analyzing) {
-        console.warn('[DeepGambit] Engine timeout — forcing reset');
-        analyzing = false;
-        if (engine) engine.postMessage('stop');
-        updateStatus(settings.enabled ? 'Watching' : 'Idle', 'active');
-      }
+      if (!engineBusy) return;
+      stoppingSearch = true;
+      sendEngineCmd('stop');
+
+      recoveryTimeout = setTimeout(() => {
+        if (engineBusy) {
+          initEngine(true);
+        }
+      }, 3000);
     }, ENGINE_TIMEOUT_MS);
   }
 
-  function clearEngineTimeout() {
-    if (engineTimeout) { clearTimeout(engineTimeout); engineTimeout = null; }
-  }
-
   function handleEngineMessage(line) {
-    if (line === 'uciok') {
-      engine.postMessage('isready');
-    } else if (line === 'readyok') {
-      engineReady = true;
-      updateStatus('Ready', 'active');
-      console.log('[DeepGambit] Stockfish ready');
-      if (settings.enabled) startWatching();
-    } else if (line.startsWith('info') && line.includes('score')) {
-      parseEvaluation(line);
-    } else if (line.startsWith('bestmove')) {
-      clearEngineTimeout();
-      const parts = line.split(' ');
-      const bestMove = parts[1];
-      if (bestMove && bestMove !== '(none)') {
-        onBestMove(bestMove);
+    if (!line) return;
+
+    if (line.startsWith('info') && line.includes('score')) {
+      if (!stoppingSearch && activeAnalysis && activeAnalysis.gen === analysisGeneration) {
+        parseEvaluation(line, activeAnalysis);
       }
-      analyzing = false;
-      updateStatus(settings.enabled ? 'Watching' : 'Idle', 'active');
-    }
-  }
-
-  function parseEvaluation(line) {
-    const depthMatch = line.match(/depth (\d+)/);
-    if (depthMatch) {
-      currentDepth = parseInt(depthMatch[1]);
-      const depthEl = evalBarEl?.querySelector('.deepgambit-depth');
-      if (depthEl) depthEl.textContent = `Depth ${currentDepth}`;
-    }
-
-    const pvMatch = line.match(/multipv (\d+)/);
-    const pvIndex = pvMatch ? parseInt(pvMatch[1]) - 1 : 0;
-
-    const cpMatch = line.match(/score cp (-?\d+)/);
-    const mateMatch = line.match(/score mate (-?\d+)/);
-    let evalText = '';
-    let evalClass = '';
-
-    if (mateMatch) {
-      const m = parseInt(mateMatch[1]);
-      evalText = m > 0 ? `M${m}` : `-M${Math.abs(m)}`;
-      evalClass = m > 0 ? 'positive' : 'negative';
-    } else if (cpMatch) {
-      const cp = parseInt(cpMatch[1]) / 100;
-      evalText = (cp >= 0 ? '+' : '') + cp.toFixed(1);
-      evalClass = cp >= 0 ? 'positive' : 'negative';
-    }
-
-    const pvMovesMatch = line.match(/ pv (.+)/);
-    const pvMoves = pvMovesMatch ? pvMovesMatch[1].split(' ').slice(0, 5) : [];
-
-    if (evalText) {
-      currentMultiPV[pvIndex] = { evalText, evalClass, moves: pvMoves };
-    }
-
-    if (evalText && evalBarEl) {
-      const primary = currentMultiPV[0];
-      if (primary) {
-        const ev = evalBarEl.querySelector('.deepgambit-eval-value');
-        ev.textContent = primary.evalText;
-        ev.className = 'deepgambit-eval-value ' + primary.evalClass;
-      }
-
-      const linesEl = evalBarEl.querySelector('.deepgambit-eval-lines');
-      if (linesEl) {
-        const lines = currentMultiPV.filter(Boolean).slice(0, settings.multiPV || 3);
-        linesEl.innerHTML = lines.map(l =>
-          `<div class="deepgambit-eval-line"><span class="deepgambit-eval-line-score ${l.evalClass}">${l.evalText}</span><span class="deepgambit-eval-line-moves">${l.moves.join(' ')}</span></div>`
-        ).join('');
-        if (lines.length > 0) linesEl.classList.add('visible');
-      }
-
-      evalBarEl.classList.add('visible');
-    }
-  }
-
-  function getBookMove(fen) {
-    if (settings.difficulty !== 'expert' && settings.difficulty !== 'extreme') return null;
-    const parts = fen.split(' ');
-    const coreFen = `${parts[0]} ${parts[1]} ${parts[2]}`;
-    const book = {
-      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq": "e2e4",
-      "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq": "c7c5",
-      "rnbqkbnr/pppppppp/8/8/3P4/8/PPP1PPPP/RNBQKBNR b KQkq": "g8f6",
-      "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq": "g1f3",
-      "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq": "g1f3"
-    };
-    return book[coreFen] || null;
-  }
-
-  function analyzePosition(fen) {
-    if (!engine || !engineReady) return;
-
-    // Stop any in-progress analysis first
-    if (analyzing) {
-      engine.postMessage('stop');
-      clearEngineTimeout();
-    }
-
-    analyzing = true;
-    currentMultiPV = [];
-    currentDepth = 0;
-    updateStatus('Thinking...', 'thinking');
-
-    // Fast opening book for expert/extreme
-    const bookMove = getBookMove(fen);
-    if (bookMove) {
-      setTimeout(() => {
-        handleEngineMessage(`bestmove ${bookMove}`);
-      }, 200 + Math.random() * 300);
       return;
     }
 
+    if (line.startsWith('bestmove')) {
+      clearEngineTimers();
+      engineBusy = false;
+
+      if (stoppingSearch) {
+        stoppingSearch = false;
+        const next = queuedAnalysis;
+        queuedAnalysis = null;
+        if (next && settings.enabled && next.gen === analysisGeneration) {
+          startEngineSearch(next);
+        }
+        return;
+      }
+
+      const finished = activeAnalysis;
+      activeAnalysis = null;
+
+      if (queuedAnalysis) {
+        const next = queuedAnalysis;
+        queuedAnalysis = null;
+        if (settings.enabled && next.gen === analysisGeneration) {
+          startEngineSearch(next);
+        }
+        return;
+      }
+
+      if (!finished || finished.gen !== analysisGeneration || !settings.enabled) return;
+
+      // Record finalized evaluation for sparkline & move quality
+      const primary = currentMultiPV[0];
+      if (primary && typeof primary.whiteCp === 'number') {
+        if (lastEvalWhiteCp !== null && lastMoverColor) {
+          lastMoveQuality = Core.classifyMoveQuality(lastEvalWhiteCp, primary.whiteCp, lastMoverColor);
+        }
+        lastEvalWhiteCp = primary.whiteCp;
+        evalHistory.push(primary.whitePct);
+        if (evalHistory.length > 60) evalHistory.shift();
+        renderHudTelemetry();
+      }
+
+      const parts = line.split(/\s+/);
+      const bestMove = parts[1];
+      if (bestMove && bestMove !== '(none)') {
+        onBestMove(bestMove, finished);
+      } else {
+        updateStatus('Game over', 'active');
+      }
+    }
+  }
+
+  function parseEvaluation(line, ctx) {
+    const depthMatch = line.match(/\bdepth (\d+)/);
+    if (depthMatch) currentDepth = parseInt(depthMatch[1], 10);
+
+    const npsMatch = line.match(/\bnps (\d+)/);
+    if (npsMatch) currentNpsText = Core.formatNps(parseInt(npsMatch[1], 10));
+
+    const pvMatch = line.match(/\bmultipv (\d+)/);
+    const pvIndex = pvMatch ? parseInt(pvMatch[1], 10) - 1 : 0;
+
+    const cpMatch = line.match(/\bscore cp (-?\d+)/);
+    const mateMatch = line.match(/\bscore mate (-?\d+)/);
+
+    let parsed = null;
+    if (mateMatch) {
+      parsed = Core.formatEval('mate', parseInt(mateMatch[1], 10), ctx.side);
+    } else if (cpMatch) {
+      parsed = Core.formatEval('cp', parseInt(cpMatch[1], 10), ctx.side);
+    } else {
+      return;
+    }
+
+    const playerSign = playerColor === 'w' ? 1 : -1;
+    const playerAdvPositive = (parsed.whiteCp * playerSign) >= 0;
+
+    const pvMovesMatch = line.match(/ pv (.+)/);
+    const uciMoves = pvMovesMatch ? pvMovesMatch[1].trim().split(/\s+/).slice(0, 6) : [];
+    const sanMoves = Core.formatPvLine(ctx.grid, uciMoves, 5);
+
+    currentMultiPV[pvIndex] = {
+      evalText: parsed.text,
+      evalClass: playerAdvPositive ? 'positive' : 'negative',
+      whiteCp: parsed.whiteCp,
+      whitePct: parsed.whitePct,
+      uciMoves,
+      sanMoves
+    };
+
+    if (pvIndex === 0) {
+      currentEvalDisplay = parsed.text;
+      currentWhitePct = parsed.whitePct;
+    }
+
+    renderHudEval(ctx);
+
+    if (settings.playMode === 'hint' && settings.showArrows && currentDepth >= 6 && pvIndex === 0) {
+      renderBoardOverlay(ctx, uciMoves[0], !ctx.isPlayerTurn);
+    }
+  }
+
+  function requestAnalysis(fen, grid, side) {
+    if (!enginePort || !engineReady || !settings.enabled) return;
+
+    const isPlayerTurn = side === playerColor;
+    if (!isPlayerTurn && !settings.liveAnalysis) return;
+
+    analysisGeneration++;
+    const gen = analysisGeneration;
+    cancelPendingMoves();
+
+    const analysisObj = {
+      fen,
+      grid: Core.cloneGrid(grid),
+      side,
+      isPlayerTurn,
+      gen
+    };
+
+    currentMultiPV = [];
+    currentDepth = 0;
+
+    if (isPlayerTurn) {
+      const bookMove = Core.getBookMove(fen, settings.difficulty, settings.customSkill);
+      if (bookMove) {
+        updateStatus('Book move', 'thinking');
+        bookMoveTimer = setTimeout(() => {
+          bookMoveTimer = null;
+          if (gen !== analysisGeneration || !settings.enabled) return;
+          currentDepth = 0;
+          currentEvalDisplay = 'Book';
+          currentWhitePct = 50;
+          currentMultiPV = [{
+            evalText: 'Book',
+            evalClass: 'positive',
+            whiteCp: 20,
+            whitePct: 50,
+            uciMoves: [bookMove],
+            sanMoves: [Core.formatSingleMoveSan(analysisObj.grid, bookMove)]
+          }];
+          renderHudEval(analysisObj, true);
+          onBestMove(bookMove, analysisObj);
+        }, 160 + Math.random() * 200);
+        return;
+      }
+    }
+
+    if (engineBusy) {
+      queuedAnalysis = analysisObj;
+      if (!stoppingSearch) {
+        stoppingSearch = true;
+        sendEngineCmd('stop');
+      }
+      return;
+    }
+
+    startEngineSearch(analysisObj);
+  }
+
+  function startEngineSearch(analysisObj) {
+    if (!enginePort || !engineReady) return;
+
+    activeAnalysis = analysisObj;
+    engineBusy = true;
+    stoppingSearch = false;
+    currentMultiPV = [];
+    currentDepth = 0;
+    currentNpsText = '';
+
+    updateStatus(analysisObj.isPlayerTurn ? 'Analyzing…' : 'Scanning…', 'thinking');
+
+    const isCustom = settings.difficulty === 'custom';
     const preset = PRESETS[settings.difficulty] || PRESETS.intermediate;
-    const depth = settings.difficulty === 'custom' ? settings.customDepth : preset.depth;
-    const skill = settings.difficulty === 'custom' ? settings.customSkill : preset.skill;
-    const moveTime = settings.difficulty === 'custom' ? 2000 : preset.moveTime;
-    const multiPV = Math.max(1, settings.multiPV || 1);
+    const depth = isCustom ? (settings.customDepth ?? 14) : preset.depth;
+    const skill = isCustom ? (settings.customSkill ?? 10) : preset.skill;
+    const limitStrength = isCustom ? false : Boolean(preset.limitStrength);
+    const elo = preset.elo || 1650;
+    const moveTime = isCustom ? Math.max(700, depth * 120) : preset.moveTime;
+    const multiPV = Math.max(1, Math.min(5, settings.multiPV || 3));
 
-    engine.postMessage(`setoption name Skill Level value ${skill}`);
-    engine.postMessage(`setoption name MultiPV value ${multiPV}`);
-    engine.postMessage(`position fen ${fen}`);
-    engine.postMessage(`go depth ${depth} movetime ${moveTime}`);
+    if (lastSentLimit !== limitStrength) {
+      sendEngineCmd(`setoption name UCI_LimitStrength value ${limitStrength}`);
+      lastSentLimit = limitStrength;
+    }
+    if (limitStrength && lastSentElo !== elo) {
+      sendEngineCmd(`setoption name UCI_Elo value ${elo}`);
+      lastSentElo = elo;
+    }
+    if (!limitStrength && lastSentSkill !== skill) {
+      sendEngineCmd(`setoption name Skill Level value ${skill}`);
+      lastSentSkill = skill;
+    }
+    if (lastSentMultiPV !== multiPV) {
+      sendEngineCmd(`setoption name MultiPV value ${multiPV}`);
+      lastSentMultiPV = multiPV;
+    }
 
+    sendEngineCmd(`position fen ${analysisObj.fen}`);
+    sendEngineCmd(`go depth ${depth} movetime ${moveTime}`);
     setEngineTimeout();
   }
 
-
   // ═══════════════════════════════════════════
-  //  MOVE EXECUTION & HIGHLIGHTING
+  //  BOARD OVERLAY — Responsive Highlights & SVG Arrows
   // ═══════════════════════════════════════════
-
-  function uciToSquares(uci) {
-    // e.g., "e2e4" -> { from: {file:4, rank:1}, to: {file:4, rank:3} }
-    const files = 'abcdefgh';
-    return {
-      from: { file: files.indexOf(uci[0]), rank: parseInt(uci[1]) - 1 },
-      to: { file: files.indexOf(uci[2]), rank: parseInt(uci[3]) - 1 },
-      promotion: uci[4] || null
-    };
-  }
-
-  function squareToClass(sq) {
-    return `square-${sq.file + 1}${sq.rank + 1}`;
-  }
 
   function clearHighlights() {
     document.querySelectorAll('.deepgambit-highlight, .deepgambit-arrow-layer').forEach(el => el.remove());
   }
 
-  function highlightMove(move) {
+  function squareToPercent(sq, isFlipped) {
+    const col = isFlipped ? (7 - sq.file) : sq.file;
+    const row = isFlipped ? sq.rank : (7 - sq.rank);
+    return { col, row };
+  }
+
+  function buildArrowElements(svg, move, style, isFlipped, isThreat = false) {
+    const fromPos = squareToPercent(move.from, isFlipped);
+    const toPos = squareToPercent(move.to, isFlipped);
+
+    const x1 = (fromPos.col + 0.5) * 100;
+    const y1 = (fromPos.row + 0.5) * 100;
+    const x2 = (toPos.col + 0.5) * 100;
+    const y2 = (toPos.row + 0.5) * 100;
+
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 1) return;
+
+    const df = Math.abs(move.to.file - move.from.file);
+    const dr = Math.abs(move.to.rank - move.from.rank);
+    const isKnight = (df === 1 && dr === 2) || (df === 2 && dr === 1);
+
+    const headLen = 30;
+    const headHalfW = 19;
+
+    let endDirX, endDirY, tipBaseX, tipBaseY;
+    const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    g.classList.add('deepgambit-arrow-group');
+    if (isThreat) g.classList.add('deepgambit-arrow-threat');
+
+    if (isKnight) {
+      const elbowX = Math.abs(dx) > Math.abs(dy) ? x2 : x1;
+      const elbowY = Math.abs(dx) > Math.abs(dy) ? y1 : y2;
+
+      const sdx = x2 - elbowX;
+      const sdy = y2 - elbowY;
+      const slen = Math.hypot(sdx, sdy) || 1;
+      endDirX = sdx / slen;
+      endDirY = sdy / slen;
+      tipBaseX = x2 - endDirX * headLen;
+      tipBaseY = y2 - endDirY * headLen;
+
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      const cornerPull = 26;
+      const d1Len = Math.hypot(elbowX - x1, elbowY - y1) || 1;
+      const preX = elbowX - ((elbowX - x1) / d1Len) * cornerPull;
+      const preY = elbowY - ((elbowY - y1) / d1Len) * cornerPull;
+      const postX = elbowX + endDirX * cornerPull;
+      const postY = elbowY + endDirY * cornerPull;
+
+      path.setAttribute('d', `M ${x1} ${y1} L ${preX} ${preY} Q ${elbowX} ${elbowY} ${postX} ${postY} L ${tipBaseX} ${tipBaseY}`);
+      path.setAttribute('stroke', style.stroke);
+      path.setAttribute('stroke-width', style.width);
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('stroke-linejoin', 'round');
+      path.setAttribute('fill', 'none');
+      if (isThreat) path.setAttribute('stroke-dasharray', '16 10');
+      g.appendChild(path);
+    } else {
+      endDirX = dx / len;
+      endDirY = dy / len;
+      const startX = x1 + endDirX * 14;
+      const startY = y1 + endDirY * 14;
+      tipBaseX = x2 - endDirX * headLen;
+      tipBaseY = y2 - endDirY * headLen;
+
+      const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      line.setAttribute('x1', startX);
+      line.setAttribute('y1', startY);
+      line.setAttribute('x2', tipBaseX);
+      line.setAttribute('y2', tipBaseY);
+      line.setAttribute('stroke', style.stroke);
+      line.setAttribute('stroke-width', style.width);
+      line.setAttribute('stroke-linecap', 'round');
+      if (isThreat) line.setAttribute('stroke-dasharray', '16 10');
+      g.appendChild(line);
+    }
+
+    const px = -endDirY * headHalfW;
+    const py = endDirX * headHalfW;
+    const head = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+    head.setAttribute(
+      'points',
+      `${x2},${y2} ${tipBaseX + px},${tipBaseY + py} ${tipBaseX - px},${tipBaseY - py}`
+    );
+    head.setAttribute('fill', style.stroke);
+    g.appendChild(head);
+
+    svg.appendChild(g);
+  }
+
+  function renderBoardOverlay(ctx, primaryUci, isThreat = false, previewUci = null) {
     clearHighlights();
     const board = getBoardElement();
     if (!board) return;
 
-    const boardRect = board.getBoundingClientRect();
-    const sqSize = boardRect.width / 8;
-    const isFlipped = playerColor === 'b';
+    const uciToHighlight = previewUci || primaryUci;
+    const primaryMove = Core.uciToSquares(uciToHighlight);
+    if (!primaryMove) return;
 
-    // Highlight FROM square
+    const isFlipped = playerColor === 'b';
+    const fromPos = squareToPercent(primaryMove.from, isFlipped);
+    const toPos = squareToPercent(primaryMove.to, isFlipped);
+
     const fromEl = document.createElement('div');
-    fromEl.className = 'deepgambit-highlight deepgambit-highlight-from';
-    fromEl.style.width = sqSize + 'px';
-    fromEl.style.height = sqSize + 'px';
-    fromEl.style.left = (isFlipped ? (7 - move.from.file) : move.from.file) * sqSize + 'px';
-    fromEl.style.top = (isFlipped ? move.from.rank : (7 - move.from.rank)) * sqSize + 'px';
+    fromEl.className = `deepgambit-highlight ${isThreat ? 'deepgambit-highlight-threat-from' : 'deepgambit-highlight-from'}`;
+    fromEl.style.left = `${fromPos.col * 12.5}%`;
+    fromEl.style.top = `${fromPos.row * 12.5}%`;
+    fromEl.style.width = '12.5%';
+    fromEl.style.height = '12.5%';
     board.appendChild(fromEl);
 
-    // Highlight TO square
     const toEl = document.createElement('div');
-    toEl.className = 'deepgambit-highlight deepgambit-highlight-to';
-    toEl.style.width = sqSize + 'px';
-    toEl.style.height = sqSize + 'px';
-    toEl.style.left = (isFlipped ? (7 - move.to.file) : move.to.file) * sqSize + 'px';
-    toEl.style.top = (isFlipped ? move.to.rank : (7 - move.to.rank)) * sqSize + 'px';
+    toEl.className = `deepgambit-highlight ${isThreat ? 'deepgambit-highlight-threat-to' : 'deepgambit-highlight-to'}`;
+    toEl.style.left = `${toPos.col * 12.5}%`;
+    toEl.style.top = `${toPos.row * 12.5}%`;
+    toEl.style.width = '12.5%';
+    toEl.style.height = '12.5%';
     board.appendChild(toEl);
 
-    // Draw arrow if enabled
-    if (settings.showArrows) drawArrow(board, move, sqSize, isFlipped);
+    if (!settings.showArrows) return;
 
-    // Update eval bar with move text
-    if (evalBarEl) {
-      const files = 'abcdefgh';
-      const moveText = `${files[move.from.file]}${move.from.rank + 1} → ${files[move.to.file]}${move.to.rank + 1}`;
-      evalBarEl.querySelector('.deepgambit-eval-move').textContent = moveText;
-    }
-  }
-
-  function drawArrow(board, move, sqSize, isFlipped) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.classList.add('deepgambit-arrow-layer');
-    svg.setAttribute('viewBox', `0 0 ${sqSize * 8} ${sqSize * 8}`);
+    svg.setAttribute('viewBox', '0 0 800 800');
+    svg.setAttribute('preserveAspectRatio', 'none');
 
-    const x1 = ((isFlipped ? (7 - move.from.file) : move.from.file) + 0.5) * sqSize;
-    const y1 = ((isFlipped ? move.from.rank : (7 - move.from.rank)) + 0.5) * sqSize;
-    const x2 = ((isFlipped ? (7 - move.to.file) : move.to.file) + 0.5) * sqSize;
-    const y2 = ((isFlipped ? move.to.rank : (7 - move.to.rank)) + 0.5) * sqSize;
+    if (previewUci) {
+      buildArrowElements(svg, primaryMove, ARROW_PALETTE[0], isFlipped, isThreat);
+    } else if (isThreat) {
+      buildArrowElements(svg, primaryMove, THREAT_ARROW_STYLE, isFlipped, true);
+    } else if (settings.showMultiArrows && currentMultiPV.length > 1) {
+      const seen = new Set();
+      const maxArrows = Math.min(currentMultiPV.length, settings.multiPV || 3, ARROW_PALETTE.length);
+      const arrowsToDraw = [];
 
-    // Shorten line for arrowhead
-    const dx = x2 - x1, dy = y2 - y1;
-    const len = Math.sqrt(dx * dx + dy * dy);
-    const headLen = sqSize * 0.3;
-    const nx = dx / len, ny = dy / len;
-    const ex = x2 - nx * headLen, ey = y2 - ny * headLen;
+      for (let i = 0; i < maxArrows; i++) {
+        const line = currentMultiPV[i];
+        const moveUci = i === 0 ? primaryUci : line?.uciMoves?.[0];
+        if (!moveUci || seen.has(moveUci)) continue;
+        seen.add(moveUci);
+        const sq = Core.uciToSquares(moveUci);
+        if (sq) arrowsToDraw.push({ sq, style: ARROW_PALETTE[i] });
+      }
 
-    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-    line.setAttribute('x1', x1); line.setAttribute('y1', y1);
-    line.setAttribute('x2', ex); line.setAttribute('y2', ey);
-    line.classList.add('deepgambit-arrow-line');
-    svg.appendChild(line);
-
-    // Arrowhead
-    const head = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-    const px = -ny * headLen * 0.5, py = nx * headLen * 0.5;
-    head.setAttribute('points',
-      `${x2},${y2} ${ex + px},${ey + py} ${ex - px},${ey - py}`);
-    head.classList.add('deepgambit-arrow-head');
-    svg.appendChild(head);
+      for (let i = arrowsToDraw.length - 1; i >= 0; i--) {
+        buildArrowElements(svg, arrowsToDraw[i].sq, arrowsToDraw[i].style, isFlipped, false);
+      }
+    } else {
+      buildArrowElements(svg, primaryMove, ARROW_PALETTE[0], isFlipped, false);
+    }
 
     board.appendChild(svg);
   }
 
-  function autoMove(moveData) {
-    const board = getBoardElement();
-    if (!board) return;
-
-    const boardRect = board.getBoundingClientRect();
-    const sqSize = boardRect.width / 8;
-    const isFlipped = playerColor === 'b';
-
-    const fromX = boardRect.left + ((isFlipped ? (7 - moveData.from.file) : moveData.from.file) + 0.5) * sqSize;
-    const fromY = boardRect.top + ((isFlipped ? moveData.from.rank : (7 - moveData.from.rank)) + 0.5) * sqSize;
-    const toX = boardRect.left + ((isFlipped ? (7 - moveData.to.file) : moveData.to.file) + 0.5) * sqSize;
-    const toY = boardRect.top + ((isFlipped ? moveData.to.rank : (7 - moveData.to.rank)) + 0.5) * sqSize;
-
-    // Simulate human-like mouse movement using PointerEvents (required for modern chess.com)
-    const evtOpts = { bubbles: true, cancelable: true, view: window, pointerId: 1, isPrimary: true };
-
-    // Mouse down on source
-    const targetElFrom = document.elementFromPoint(fromX, fromY);
-    const downEvt = new PointerEvent('pointerdown', { ...evtOpts, clientX: fromX, clientY: fromY, button: 0 });
-    targetElFrom?.dispatchEvent(downEvt);
-    targetElFrom?.dispatchEvent(new MouseEvent('mousedown', { ...evtOpts, clientX: fromX, clientY: fromY, button: 0 }));
-
-    // Animate mouse movement
-    const steps = settings.humanLike ? 12 : 2;
-    let step = 0;
-    
-    const curveDeviation = (Math.random() - 0.5) * 60; // Max 30px deviation
-
-    function doStep() {
-      step++;
-      const t = step / steps;
-      // Smooth sine easing
-      const ease = Math.sin((t * Math.PI) / 2);
-      
-      const curve = Math.sin(t * Math.PI) * curveDeviation;
-      const cx = fromX + (toX - fromX) * ease + curve;
-      const cy = fromY + (toY - fromY) * ease + curve * 0.5;
-
-      const moveEvt = new PointerEvent('pointermove', { ...evtOpts, clientX: cx, clientY: cy, button: 0 });
-      document.elementFromPoint(cx, cy)?.dispatchEvent(moveEvt);
-
-      if (step < steps) {
-        setTimeout(doStep, settings.humanLike ? 15 + Math.random() * 20 : 5);
-      } else {
-        // Mouse up on target
-        setTimeout(() => {
-          const targetElTo = document.elementFromPoint(toX, toY);
-          const upEvt = new PointerEvent('pointerup', { ...evtOpts, clientX: toX, clientY: toY, button: 0 });
-          targetElTo?.dispatchEvent(upEvt);
-          targetElTo?.dispatchEvent(new MouseEvent('mouseup', { ...evtOpts, clientX: toX, clientY: toY, button: 0 }));
-
-          // Handle promotion
-          if (moveData.promotion) {
-            setTimeout(() => selectPromotion(moveData.promotion), 200);
-          }
-
-          showNotification('Move played ✓');
-          clearHighlights();
-        }, settings.humanLike ? 20 + Math.random() * 40 : 10);
-      }
-    }
-
-    setTimeout(doStep, settings.humanLike ? 50 : 10);
-  }
-
-  function selectPromotion(piece) {
-    // Chess.com shows promotion modal; click the right piece
-    const map = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' };
-    const name = map[piece] || 'queen';
-    const btn = document.querySelector(
-      `.promotion-piece[data-piece="${name}"], .promotion-area .${piece}, [class*="promotion"] [class*="${name}"]`
-    );
-    if (btn) btn.click();
-  }
-
   // ═══════════════════════════════════════════
-  //  HUMAN-LIKE DELAY SIMULATION
+  //  AUTO MOVE & HUMAN SIMULATION
   // ═══════════════════════════════════════════
 
   function getHumanDelay() {
-    if (!settings.humanLike) return 100;
-    const min = settings.humanDelayMin || 1000;
-    const max = settings.humanDelayMax || 5000;
-    // Gaussian-like distribution centered around the middle
-    const u1 = Math.random(), u2 = Math.random();
+    if (!settings.humanLike) return 80;
+    const min = settings.humanDelayMin ?? 1000;
+    const max = Math.max(min, settings.humanDelayMax ?? 4500);
+    const u1 = Math.max(Math.random(), 1e-7);
+    const u2 = Math.random();
     const gaussian = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
     const normalized = Math.max(0, Math.min(1, 0.5 + gaussian * 0.2));
     return min + (max - min) * normalized;
   }
 
-  function onBestMove(uciMove) {
-    const moveData = uciToSquares(uciMove);
+  function autoMove(moveData) {
+    const board = getBoardElement();
+    if (!board || !moveData) return;
+
+    const boardRect = board.getBoundingClientRect();
+    if (boardRect.width === 0) return;
+
+    const sqSize = boardRect.width / 8;
+    const isFlipped = playerColor === 'b';
+    const fromPos = squareToPercent(moveData.from, isFlipped);
+    const toPos = squareToPercent(moveData.to, isFlipped);
+
+    const jitter = () => settings.humanLike ? (Math.random() - 0.5) * sqSize * 0.22 : 0;
+
+    const fromX = boardRect.left + (fromPos.col + 0.5) * sqSize + jitter();
+    const fromY = boardRect.top + (fromPos.row + 0.5) * sqSize + jitter();
+    const toX = boardRect.left + (toPos.col + 0.5) * sqSize + jitter();
+    const toY = boardRect.top + (toPos.row + 0.5) * sqSize + jitter();
+
+    const baseOpts = {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      pointerId: 1,
+      pointerType: 'mouse',
+      isPrimary: true,
+      button: 0
+    };
+
+    const targetFrom = document.elementFromPoint(fromX, fromY) || board;
+    targetFrom.dispatchEvent(new PointerEvent('pointerdown', { ...baseOpts, buttons: 1, clientX: fromX, clientY: fromY }));
+    targetFrom.dispatchEvent(new MouseEvent('mousedown', { ...baseOpts, buttons: 1, clientX: fromX, clientY: fromY }));
+
+    const steps = settings.humanLike ? 10 + Math.floor(Math.random() * 5) : 2;
+    let step = 0;
+    const curveDeviation = settings.humanLike ? (Math.random() - 0.5) * 48 : 0;
+
+    function doStep() {
+      step++;
+      const t = step / steps;
+      const ease = Math.sin((t * Math.PI) / 2);
+      const curve = Math.sin(t * Math.PI) * curveDeviation;
+      const cx = fromX + (toX - fromX) * ease + curve;
+      const cy = fromY + (toY - fromY) * ease + curve * 0.45;
+
+      const elAt = document.elementFromPoint(cx, cy) || board;
+      elAt.dispatchEvent(new PointerEvent('pointermove', { ...baseOpts, buttons: 1, clientX: cx, clientY: cy }));
+
+      if (step < steps) {
+        setTimeout(doStep, settings.humanLike ? 14 + Math.random() * 18 : 5);
+      } else {
+        setTimeout(() => {
+          const targetTo = document.elementFromPoint(toX, toY) || board;
+          targetTo.dispatchEvent(new PointerEvent('pointerup', { ...baseOpts, buttons: 0, clientX: toX, clientY: toY }));
+          targetTo.dispatchEvent(new MouseEvent('mouseup', { ...baseOpts, buttons: 0, clientX: toX, clientY: toY }));
+
+          if (moveData.promotion) {
+            setTimeout(() => selectPromotion(moveData.promotion), 180);
+          }
+
+          showNotification('Move played');
+          clearHighlights();
+        }, settings.humanLike ? 20 + Math.random() * 35 : 8);
+      }
+    }
+
+    setTimeout(doStep, settings.humanLike ? 35 + Math.random() * 25 : 8);
+  }
+
+  function selectPromotion(piece) {
+    const map = { q: 'queen', r: 'rook', b: 'bishop', n: 'knight' };
+    const name = map[piece] || 'queen';
+    const colorCode = `${playerColor}${piece}`;
+    const btn = document.querySelector(
+      `.promotion-window .promotion-piece.${colorCode}, ` +
+      `.promotion-piece.${colorCode}, ` +
+      `.promotion-piece[data-piece="${name}"], ` +
+      `.promotion-area .${piece}, ` +
+      `[class*="promotion"] [class*="${name}"]`
+    );
+    if (btn) btn.click();
+  }
+
+  function onBestMove(uciMove, ctx) {
+    const moveData = Core.uciToSquares(uciMove);
+    if (!moveData) return;
+
+    currentBestUci = uciMove;
+    currentIsThreat = !ctx.isPlayerTurn;
+
+    renderHudBestMove(ctx, uciMove);
+
+    if (!ctx.isPlayerTurn) {
+      if (settings.showArrows) {
+        renderBoardOverlay(ctx, uciMove, true);
+      }
+      updateStatus('Opponent turn', 'active');
+      return;
+    }
 
     if (settings.playMode === 'auto') {
+      if (settings.showArrows) {
+        renderBoardOverlay(ctx, uciMove, false);
+      }
+
       const delay = getHumanDelay();
-      updateStatus(`Moving in ${(delay / 1000).toFixed(1)}s...`, 'thinking');
+      updateStatus(`Moving in ${(delay / 1000).toFixed(1)}s`, 'thinking');
+      const savedBoard = Core.gridToFen(ctx.grid);
+      const gen = ctx.gen;
 
-      const savedFen = lastAnalyzedFen;
+      autoMoveTimer = setTimeout(() => {
+        autoMoveTimer = null;
+        if (!settings.enabled || settings.playMode !== 'auto' || gen !== analysisGeneration) return;
 
-      setTimeout(() => {
-        // Abort if the board state changed during our delay (prevents premoves/stale moves)
-        const grid = readBoardPieces();
-        if (!grid) return;
-        const currentBoard = gridToFen(grid);
-        const castling = detectCastlingRights(grid);
-        const currentFen = `${currentBoard} ${cachedSide} ${castling} - 0 1`;
-
-        if (currentFen !== savedFen) {
-          console.log('[DeepGambit] Auto-move aborted. Board state changed.');
+        const liveGrid = readBoardPieces();
+        if (!liveGrid || Core.gridToFen(liveGrid) !== savedBoard) {
           return;
         }
 
@@ -611,214 +960,645 @@
         updateStatus('Watching', 'active');
       }, delay);
     } else {
-      // Hint mode: just highlight
-      highlightMove(moveData);
-      updateStatus('Hint Ready', 'active');
+      renderBoardOverlay(ctx, uciMove, false);
+      updateStatus('Hint ready', 'active');
     }
   }
 
   // ═══════════════════════════════════════════
-  //  BOARD WATCHING (MutationObserver)
+  //  BOARD WATCHING (Smart MutationObserver + Watchdog)
   // ═══════════════════════════════════════════
 
+  function isOwnOverlayNode(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const cl = node.classList;
+    if (!cl) return false;
+    for (const c of cl) {
+      if (c.startsWith('deepgambit-')) return true;
+    }
+    return false;
+  }
+
+  function hasRelevantBoardMutation(mutations) {
+    for (const m of mutations) {
+      if (m.type === 'attributes') {
+        if (!isOwnOverlayNode(m.target)) return true;
+      } else if (m.type === 'childList') {
+        for (const n of m.addedNodes) {
+          if (!isOwnOverlayNode(n)) return true;
+        }
+        for (const n of m.removedNodes) {
+          if (!isOwnOverlayNode(n)) return true;
+        }
+      }
+    }
+    return false;
+  }
+
   function startWatching() {
-    stopWatching();
+    stopWatching(false);
+    if (!settings.enabled) return;
+
     const board = getBoardElement();
     if (!board) {
-      // Retry after delay
-      setTimeout(startWatching, 2000);
+      updateStatus('Waiting for board', 'thinking');
+      retryWatchTimer = setTimeout(startWatching, 1500);
       return;
     }
 
     playerColor = detectPlayerColor();
-    console.log('[DeepGambit] Watching board. Player color:', playerColor);
 
-    boardObserver = new MutationObserver(() => {
+    boardObserver = new MutationObserver((mutations) => {
       if (!settings.enabled) return;
-      // Re-detect color if it seems wrong (e.g. board flipped mid-game)
+      if (!hasRelevantBoardMutation(mutations)) return;
+
       const currentColor = detectPlayerColor();
       if (currentColor !== playerColor) {
         playerColor = currentColor;
-        lastAnalyzedFen = ''; // Reset to force re-analysis
+        lastAnalyzedFen = '';
         lastBoardState = '';
+        prevGrid = null;
       }
       checkForNewPosition();
     });
 
     boardObserver.observe(board, {
-      childList: true, subtree: true,
-      attributes: true, attributeFilter: ['class', 'style']
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style']
     });
 
-    // Also watch for page navigation (new game)
-    if (navObserverRef) { navObserverRef.disconnect(); navObserverRef = null; }
-    const gameContainer = document.querySelector('#board-layout-main, .board-layout-main, .game-layout');
-    if (gameContainer) {
-      navObserverRef = new MutationObserver(() => {
-        playerColor = detectPlayerColor();
+    watchdogInterval = setInterval(() => {
+      if (!settings.enabled) return;
+      if (cachedBoardEl && !cachedBoardEl.isConnected) {
+        cachedBoardEl = null;
         lastAnalyzedFen = '';
         lastBoardState = '';
-      });
-      navObserverRef.observe(gameContainer, { childList: true, subtree: true });
-    }
+        prevGrid = null;
+        resetGameTelemetry();
+        startWatching();
+        return;
+      }
+      const col = detectPlayerColor();
+      if (col !== playerColor) {
+        playerColor = col;
+        lastAnalyzedFen = '';
+        checkForNewPosition();
+      }
+    }, 1200);
 
-    // Initial check
+    updateHudVisibility();
     checkForNewPosition();
     updateStatus('Watching', 'active');
   }
 
-  function stopWatching() {
+  function stopWatching(clearHud = true) {
+    if (retryWatchTimer) { clearTimeout(retryWatchTimer); retryWatchTimer = null; }
     if (boardObserver) { boardObserver.disconnect(); boardObserver = null; }
-    if (navObserverRef) { navObserverRef.disconnect(); navObserverRef = null; }
-    clearEngineTimeout();
+    if (watchdogInterval) { clearInterval(watchdogInterval); watchdogInterval = null; }
+    if (checkDebounce) { clearTimeout(checkDebounce); checkDebounce = null; }
+
+    analysisGeneration++;
+    queuedAnalysis = null;
+    cancelPendingMoves();
+    clearEngineTimers();
+
+    if (engineBusy && enginePort) {
+      stoppingSearch = true;
+      sendEngineCmd('stop');
+    }
+
     clearHighlights();
-    analyzing = false;
+    currentBestUci = null;
+    if (clearHud) {
+      updateHudVisibility();
+    }
   }
 
-  let checkDebounce = null;
-  function checkForNewPosition() {
+  function checkForNewPosition(force = false) {
     clearTimeout(checkDebounce);
     checkDebounce = setTimeout(() => {
+      if (!settings.enabled) return;
+
       const grid = readBoardPieces();
       if (!grid) return;
 
-      const currentBoard = gridToFen(grid);
+      const currentBoard = Core.gridToFen(grid);
+      let transition = null;
 
-      if (currentBoard !== lastBoardState) {
-        // Board pieces physically changed
+      if (currentBoard !== lastBoardState || force) {
+        if (currentBoard === Core.STARTING_PLACEMENT) {
+          resetGameTelemetry();
+        } else if (prevGrid && currentBoard !== lastBoardState) {
+          transition = Core.analyzeBoardTransition(prevGrid, grid, castlingLost);
+          if (transition.isJump) {
+            resetGameTelemetry();
+          } else {
+            lastMoverColor = transition.moverColor;
+          }
+          enPassantSquare = transition.enPassant;
+        }
+
+        const recognized = Core.detectOpening(currentBoard);
+        if (recognized) currentOpening = recognized;
+        currentMaterial = Core.computeMaterialBalance(grid);
+
         lastBoardState = currentBoard;
-        cachedSide = guessSideToMove(); // LOCK the side-to-move
+        cachedSide = guessSideToMove(grid, transition);
+        prevGrid = Core.cloneGrid(grid);
         clearHighlights();
-        analyzing = false; // Reset analyzing state for new board
+        renderHudTelemetry();
       }
 
-      const castling = detectCastlingRights(grid);
-      const fen = `${currentBoard} ${cachedSide} ${castling} - 0 1`;
+      const castling = Core.detectCastlingRights(grid, castlingLost);
+      const fen = `${currentBoard} ${cachedSide} ${castling} ${enPassantSquare} 0 1`;
 
-      if (cachedSide !== playerColor) {
-        return; // Not our turn, wait. Arrow is already cleared if board changed.
+      if (!force && fen === lastAnalyzedFen) {
+        return;
       }
 
-      // It's our turn. Have we already analyzed this exact FEN?
-      if (fen === lastAnalyzedFen) {
-        return; // Already analyzing or analyzed. Arrow will stay fixed.
+      const isPlayerTurn = cachedSide === playerColor;
+      if (!isPlayerTurn && !settings.liveAnalysis) {
+        lastAnalyzedFen = fen;
+        updateStatus('Opponent turn', 'active');
+        return;
       }
 
       lastAnalyzedFen = fen;
-      analyzePosition(fen);
-    }, 300);
+      requestAnalysis(fen, grid, cachedSide);
+    }, force ? 40 : 220);
+  }
+
+  function copyCurrentFen() {
+    const fen = lastAnalyzedFen || (() => {
+      const grid = readBoardPieces();
+      if (!grid) return '';
+      return `${Core.gridToFen(grid)} ${cachedSide} ${Core.detectCastlingRights(grid, castlingLost)} ${enPassantSquare} 0 1`;
+    })();
+    if (!fen) return false;
+    try {
+      navigator.clipboard?.writeText(fen);
+    } catch (_) {}
+    showNotification('FEN copied');
+    return fen;
   }
 
   // ═══════════════════════════════════════════
-  //  UI ELEMENTS
+  //  DRAGGABLE TOURNAMENT-SLATE FLOATING HUD
   // ═══════════════════════════════════════════
 
   function createUI() {
-    // Status badge
-    statusEl = document.createElement('div');
-    statusEl.className = 'deepgambit-status';
-    statusEl.innerHTML = `
-      <div class="deepgambit-status-dot inactive"></div>
-      <span class="deepgambit-status-text">DeepGambit Off</span>
+    hudEl = document.createElement('div');
+    hudEl.className = 'deepgambit-hud';
+    hudEl.innerHTML = `
+      <div class="deepgambit-hud-header" title="Drag to reposition">
+        <div class="deepgambit-hud-status">
+          <span class="deepgambit-status-dot inactive"></span>
+          <span class="deepgambit-status-text">DeepGambit off</span>
+        </div>
+        <div class="deepgambit-hud-actions">
+          <button type="button" class="deepgambit-icon-btn deepgambit-btn-fen" title="Copy FEN" aria-label="Copy FEN">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+          </button>
+          <button type="button" class="deepgambit-icon-btn deepgambit-btn-analyze" title="Analyze now (Alt+Shift+G)" aria-label="Analyze now">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+            </svg>
+          </button>
+          <button type="button" class="deepgambit-icon-btn deepgambit-btn-collapse" title="Collapse panel" aria-label="Collapse panel">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+              <line x1="5" y1="12" x2="19" y2="12"/>
+            </svg>
+          </button>
+          <button type="button" class="deepgambit-icon-btn deepgambit-btn-power" title="Toggle engine (Ctrl+Shift+G)" aria-label="Toggle engine">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+              <path d="M12 2v6M18.36 6.64a9 9 0 1 1-12.73 0"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="deepgambit-hud-body">
+        <div class="deepgambit-eval-stage">
+          <div class="deepgambit-gauge-track" aria-hidden="true">
+            <div class="deepgambit-gauge-fill" style="width: 50%"></div>
+          </div>
+          <svg class="deepgambit-sparkline" viewBox="0 0 224 24" preserveAspectRatio="none" aria-hidden="true">
+            <line x1="0" y1="12" x2="224" y2="12" class="deepgambit-spark-mid"/>
+            <path class="deepgambit-spark-area" d=""/>
+            <path class="deepgambit-spark-line" d=""/>
+          </svg>
+        </div>
+
+        <div class="deepgambit-eval-row">
+          <div class="deepgambit-eval-value">0.0</div>
+          <div class="deepgambit-eval-meta">
+            <span class="deepgambit-quality-tag hidden"></span>
+            <span class="deepgambit-turn-pill">—</span>
+            <span class="deepgambit-depth">D0</span>
+          </div>
+        </div>
+
+        <div class="deepgambit-best-row">
+          <span class="deepgambit-best-san">—</span>
+          <span class="deepgambit-best-uci"></span>
+        </div>
+
+        <div class="deepgambit-telemetry-row">
+          <span class="deepgambit-opening">Starting position</span>
+          <span class="deepgambit-material">Even</span>
+        </div>
+
+        <div class="deepgambit-eval-lines"></div>
+
+        <div class="deepgambit-hud-foot">
+          <span class="deepgambit-engine-chip">SF19</span>
+          <span class="deepgambit-nps"></span>
+        </div>
+      </div>
     `;
-    statusEl.addEventListener('click', () => {
+
+    document.body.appendChild(hudEl);
+    restoreHudPosition();
+    bindHudInteractions();
+    updateHudVisibility();
+  }
+
+  function bindHudInteractions() {
+    const powerBtn = hudEl.querySelector('.deepgambit-btn-power');
+    const analyzeBtn = hudEl.querySelector('.deepgambit-btn-analyze');
+    const fenBtn = hudEl.querySelector('.deepgambit-btn-fen');
+    const collapseBtn = hudEl.querySelector('.deepgambit-btn-collapse');
+    const header = hudEl.querySelector('.deepgambit-hud-header');
+
+    powerBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
       settings.enabled = !settings.enabled;
       chrome.runtime.sendMessage({ type: 'TOGGLE_ENGINE', enabled: settings.enabled });
-      if (settings.enabled) {
+      if (settings.enabled && engineReady) {
         startWatching();
-      } else {
+      } else if (!settings.enabled) {
         stopWatching();
         updateStatus('Off', 'inactive');
       }
+      updateHudVisibility();
     });
-    document.body.appendChild(statusEl);
 
-    // Eval bar
-    evalBarEl = document.createElement('div');
-    evalBarEl.className = 'deepgambit-eval-bar';
-    evalBarEl.innerHTML = `
-      <div class="deepgambit-eval-header">
-        <div class="deepgambit-eval-label">Evaluation</div>
-        <div class="deepgambit-depth"></div>
-      </div>
-      <div class="deepgambit-eval-value">0.0</div>
-      <div class="deepgambit-eval-move"></div>
-      <div class="deepgambit-eval-lines"></div>
-    `;
-    document.body.appendChild(evalBarEl);
+    analyzeBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!settings.enabled) {
+        settings.enabled = true;
+        chrome.runtime.sendMessage({ type: 'TOGGLE_ENGINE', enabled: true });
+        if (engineReady) startWatching();
+      }
+      lastAnalyzedFen = '';
+      checkForNewPosition(true);
+    });
 
-    // Keyboard shortcut: Ctrl+Shift+G to toggle
-    document.addEventListener('keydown', (e) => {
-      if (e.ctrlKey && e.shiftKey && e.key === 'G') {
-        e.preventDefault();
-        settings.enabled = !settings.enabled;
-        chrome.runtime.sendMessage({ type: 'TOGGLE_ENGINE', enabled: settings.enabled });
-        if (settings.enabled && engineReady) {
-          startWatching();
-        } else if (!settings.enabled) {
-          stopWatching();
-          updateStatus('Off', 'inactive');
-        }
+    fenBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyCurrentFen();
+    });
+
+    collapseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      hudCollapsed = !hudCollapsed;
+      hudEl.classList.toggle('collapsed', hudCollapsed);
+    });
+
+    const linesEl = hudEl.querySelector('.deepgambit-eval-lines');
+    let lastHoveredUci = null;
+    linesEl.addEventListener('mouseover', (e) => {
+      const row = e.target.closest('.deepgambit-eval-line');
+      const uci = row?.dataset?.uci || null;
+      if (!uci || uci === lastHoveredUci) return;
+      lastHoveredUci = uci;
+      if (settings.showArrows && prevGrid) {
+        renderBoardOverlay({ grid: prevGrid, side: cachedSide, isPlayerTurn: !currentIsThreat }, currentBestUci, currentIsThreat, uci);
       }
     });
+    linesEl.addEventListener('mouseleave', () => {
+      if (!lastHoveredUci) return;
+      lastHoveredUci = null;
+      if (settings.showArrows && currentBestUci && prevGrid) {
+        renderBoardOverlay({ grid: prevGrid, side: cachedSide, isPlayerTurn: !currentIsThreat }, currentBestUci, currentIsThreat);
+      }
+    });
+    linesEl.addEventListener('click', (e) => {
+      const row = e.target.closest('.deepgambit-eval-line');
+      const sanText = row?.querySelector('.deepgambit-eval-line-moves')?.textContent?.trim();
+      if (sanText) {
+        try { navigator.clipboard?.writeText(sanText); } catch (_) {}
+        showNotification('Line copied');
+      }
+    });
+
+    let dragging = false;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    header.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      dragging = true;
+      const rect = hudEl.getBoundingClientRect();
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+      header.setPointerCapture(e.pointerId);
+      hudEl.classList.add('dragging');
+    });
+
+    header.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const maxX = Math.max(8, window.innerWidth - hudEl.offsetWidth - 8);
+      const maxY = Math.max(8, window.innerHeight - hudEl.offsetHeight - 8);
+      const left = Math.max(8, Math.min(maxX, e.clientX - offsetX));
+      const top = Math.max(8, Math.min(maxY, e.clientY - offsetY));
+      hudEl.style.left = `${left}px`;
+      hudEl.style.top = `${top}px`;
+      hudEl.style.right = 'auto';
+      hudEl.style.bottom = 'auto';
+    });
+
+    header.addEventListener('pointerup', (e) => {
+      if (!dragging) return;
+      dragging = false;
+      hudEl.classList.remove('dragging');
+      try {
+        header.releasePointerCapture(e.pointerId);
+        const rect = hudEl.getBoundingClientRect();
+        localStorage.setItem(HUD_POS_KEY, JSON.stringify({ left: Math.round(rect.left), top: Math.round(rect.top) }));
+      } catch (_) {}
+    });
+
+    window.addEventListener('resize', clampHudToViewport);
+  }
+
+  function restoreHudPosition() {
+    try {
+      const raw = localStorage.getItem(HUD_POS_KEY);
+      if (!raw) return;
+      const pos = JSON.parse(raw);
+      if (typeof pos.left === 'number' && typeof pos.top === 'number') {
+        hudEl.style.left = `${pos.left}px`;
+        hudEl.style.top = `${pos.top}px`;
+        hudEl.style.right = 'auto';
+        hudEl.style.bottom = 'auto';
+        clampHudToViewport();
+      }
+    } catch (_) {}
+  }
+
+  function clampHudToViewport() {
+    if (!hudEl || hudEl.style.left === '') return;
+    const rect = hudEl.getBoundingClientRect();
+    const maxX = Math.max(8, window.innerWidth - rect.width - 8);
+    const maxY = Math.max(8, window.innerHeight - rect.height - 8);
+    hudEl.style.left = `${Math.max(8, Math.min(maxX, rect.left))}px`;
+    hudEl.style.top = `${Math.max(8, Math.min(maxY, rect.top))}px`;
+  }
+
+  function updateHudVisibility() {
+    if (!hudEl) return;
+    const powerBtn = hudEl.querySelector('.deepgambit-btn-power');
+    powerBtn?.classList.toggle('active', settings.enabled);
+
+    const showBody = settings.enabled && settings.showEvalBar !== false;
+    hudEl.classList.toggle('body-visible', showBody);
+    hudEl.classList.toggle('engine-on', settings.enabled);
+  }
+
+  function renderHudTelemetry() {
+    if (!hudEl) return;
+    const openEl = hudEl.querySelector('.deepgambit-opening');
+    if (openEl) {
+      openEl.textContent = currentOpening
+        ? `${currentOpening.eco} · ${currentOpening.name}`
+        : 'Open position';
+    }
+
+    const matEl = hudEl.querySelector('.deepgambit-material');
+    if (matEl) {
+      matEl.textContent = currentMaterial.label;
+    }
+
+    const qualEl = hudEl.querySelector('.deepgambit-quality-tag');
+    if (qualEl) {
+      if (settings.showMoveQuality !== false && lastMoveQuality) {
+        qualEl.textContent = lastMoveQuality.label;
+        qualEl.className = `deepgambit-quality-tag quality-${lastMoveQuality.key}`;
+      } else {
+        qualEl.className = 'deepgambit-quality-tag hidden';
+      }
+    }
+
+    const sparkLine = hudEl.querySelector('.deepgambit-spark-line');
+    const sparkArea = hudEl.querySelector('.deepgambit-spark-area');
+    if (sparkLine && sparkArea) {
+      const { line, area } = Core.buildSparklinePoints(evalHistory, 224, 24);
+      sparkLine.setAttribute('d', line);
+      sparkArea.setAttribute('d', area);
+    }
+  }
+
+  function renderHudEval(ctx, isBook = false) {
+    if (!hudEl) return;
+
+    const primary = currentMultiPV[0];
+    if (primary) {
+      const evEl = hudEl.querySelector('.deepgambit-eval-value');
+      evEl.textContent = primary.evalText;
+      evEl.className = `deepgambit-eval-value ${primary.evalClass}`;
+
+      const gaugeFill = hudEl.querySelector('.deepgambit-gauge-fill');
+      if (gaugeFill) gaugeFill.style.width = `${primary.whitePct}%`;
+    }
+
+    const depthEl = hudEl.querySelector('.deepgambit-depth');
+    if (depthEl) depthEl.textContent = isBook ? 'Book' : `D${currentDepth}`;
+
+    const npsEl = hudEl.querySelector('.deepgambit-nps');
+    if (npsEl) npsEl.textContent = isBook ? 'Opening book' : currentNpsText;
+
+    const turnPill = hudEl.querySelector('.deepgambit-turn-pill');
+    if (turnPill) {
+      turnPill.textContent = ctx.isPlayerTurn ? 'Your turn' : 'Threat';
+      turnPill.className = `deepgambit-turn-pill ${ctx.isPlayerTurn ? 'ours' : 'theirs'}`;
+    }
+
+    const linesEl = hudEl.querySelector('.deepgambit-eval-lines');
+    if (linesEl) {
+      const lines = currentMultiPV.filter(Boolean).slice(0, settings.multiPV || 3);
+      linesEl.innerHTML = lines.map((l, idx) => {
+        const firstUci = l.uciMoves?.[0] || '';
+        const movesText = (l.sanMoves && l.sanMoves.length > 0 ? l.sanMoves : l.uciMoves).join(' ');
+        return (
+          `<div class="deepgambit-eval-line" data-uci="${firstUci}" data-rank="${idx + 1}" title="Hover to preview, click to copy">` +
+          `<span class="deepgambit-line-rank">${idx + 1}</span>` +
+          `<span class="deepgambit-eval-line-score ${l.evalClass}">${l.evalText}</span>` +
+          `<span class="deepgambit-eval-line-moves">${movesText}</span>` +
+          `</div>`
+        );
+      }).join('');
+      linesEl.classList.toggle('visible', lines.length > 0);
+    }
+
+    if (primary?.uciMoves?.[0]) {
+      renderHudBestMove(ctx, primary.uciMoves[0]);
+    }
+  }
+
+  function renderHudBestMove(ctx, uciMove) {
+    if (!hudEl || !uciMove) return;
+    const mv = Core.uciToSquares(uciMove);
+    const sanEl = hudEl.querySelector('.deepgambit-best-san');
+    const uciEl = hudEl.querySelector('.deepgambit-best-uci');
+    if (sanEl) {
+      sanEl.textContent = Core.formatSingleMoveSan(ctx.grid, uciMove);
+      sanEl.className = `deepgambit-best-san ${ctx.isPlayerTurn ? '' : 'threat'}`;
+    }
+    if (uciEl && mv) {
+      const promo = mv.promotion ? `=${mv.promotion.toUpperCase()}` : '';
+      uciEl.textContent = `${Core.FILES[mv.from.file]}${mv.from.rank + 1} → ${Core.FILES[mv.to.file]}${mv.to.rank + 1}${promo}`;
+    }
+  }
+
+  function renderHudEngineBadge() {
+    if (!hudEl) return;
+    const chip = hudEl.querySelector('.deepgambit-engine-chip');
+    if (chip) {
+      chip.textContent = activeEngineInfo.shortLabel || 'SF19';
+      chip.title = activeEngineInfo.idName || 'Stockfish 19';
+    }
   }
 
   function updateStatus(text, state) {
-    if (!statusEl) return;
-    statusEl.querySelector('.deepgambit-status-text').textContent = `DeepGambit: ${text}`;
-    const dot = statusEl.querySelector('.deepgambit-status-dot');
-    dot.className = 'deepgambit-status-dot';
-    if (state === 'inactive') dot.classList.add('inactive');
-    else if (state === 'thinking') dot.classList.add('thinking');
-    // 'active' = default green
+    currentStatusText = text;
+    currentStatusState = state;
+    if (!hudEl) return;
+    const textEl = hudEl.querySelector('.deepgambit-status-text');
+    if (textEl) textEl.textContent = text === 'Off' ? 'DeepGambit off' : text;
+    const dot = hudEl.querySelector('.deepgambit-status-dot');
+    if (dot) {
+      dot.className = 'deepgambit-status-dot';
+      if (state === 'inactive') dot.classList.add('inactive');
+      else if (state === 'thinking') dot.classList.add('thinking');
+    }
   }
 
   function showNotification(msg) {
-    // Remove existing notification to prevent stacking
     document.querySelectorAll('.deepgambit-notification').forEach(n => n.remove());
     const el = document.createElement('div');
     el.className = 'deepgambit-notification';
     el.textContent = msg;
     document.body.appendChild(el);
-    setTimeout(() => el.remove(), 3200);
+    setTimeout(() => el.remove(), 2200);
   }
 
   // ═══════════════════════════════════════════
-  //  SETTINGS SYNC
+  //  SETTINGS SYNC & POPUP STATUS BRIDGE
   // ═══════════════════════════════════════════
 
   function loadSettings() {
     chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (res) => {
-      if (res) {
+      if (!chrome.runtime.lastError && res) {
         settings = { ...settings, ...res };
-        if (settings.enabled && engineReady) startWatching();
       }
+      updateHudVisibility();
+      initEngine(false);
     });
   }
 
-  chrome.runtime.onMessage.addListener((msg) => {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.type === 'GET_STATUS') {
+      const hasBoard = Boolean(getBoardElement());
+      sendResponse({
+        connected: true,
+        hasBoard,
+        enabled: settings.enabled,
+        engineReady,
+        engineInfo: activeEngineInfo,
+        nps: currentNpsText,
+        statusText: currentStatusText,
+        statusState: currentStatusState,
+        playerColor,
+        sideToMove: cachedSide,
+        evalText: currentEvalDisplay,
+        whitePct: currentWhitePct,
+        depth: currentDepth,
+        opening: currentOpening,
+        material: currentMaterial,
+        moveQuality: lastMoveQuality,
+        fen: lastAnalyzedFen
+      });
+      return true;
+    }
+
+    if (msg.type === 'COPY_FEN') {
+      const fen = copyCurrentFen();
+      sendResponse({ ok: Boolean(fen), fen });
+      return true;
+    }
+
     if (msg.type === 'SETTINGS_UPDATED') {
       const wasEnabled = settings.enabled;
-      settings = { ...settings, ...msg.settings };
+      const prevMode = settings.playMode;
+      const prevEngine = settings.engineType;
+      const prevThreads = settings.threads;
+      const prevHash = settings.hashSize;
 
-      if (settings.enabled && !wasEnabled && engineReady) {
-        startWatching();
-        updateStatus('Watching', 'active');
-      } else if (!settings.enabled && wasEnabled) {
+      settings = { ...settings, ...msg.settings };
+      updateHudVisibility();
+      renderHudTelemetry();
+
+      const engineChanged = settings.engineType !== prevEngine;
+      const perfChanged = settings.threads !== prevThreads || settings.hashSize !== prevHash;
+
+      if (!settings.enabled && wasEnabled) {
         stopWatching();
         updateStatus('Off', 'inactive');
       }
 
-      // If difficulty changed, re-analyze current position
-      if (settings.enabled && engineReady) {
+      if (engineChanged) {
         lastAnalyzedFen = '';
-        checkForNewPosition();
+        initEngine(false);
+        return;
       }
+
+      if (perfChanged && enginePort) {
+        enginePort.postMessage({
+          type: 'ENGINE_OPTIONS',
+          threads: settings.threads || 4,
+          hash: settings.hashSize || 32
+        });
+      }
+
+      if (settings.enabled && !wasEnabled) {
+        if (engineReady) startWatching();
+      } else if (settings.enabled && engineReady) {
+        if (prevMode === 'auto' && settings.playMode !== 'auto') {
+          cancelPendingMoves();
+        }
+        if (!settings.showArrows) {
+          clearHighlights();
+        }
+        lastAnalyzedFen = '';
+        checkForNewPosition(true);
+      }
+      return;
     }
 
     if (msg.type === 'ANALYZE_NOW') {
+      cachedBoardEl = null;
+      if (!settings.enabled) {
+        settings.enabled = true;
+        chrome.runtime.sendMessage({ type: 'TOGGLE_ENGINE', enabled: true });
+        if (engineReady) startWatching();
+      }
       lastAnalyzedFen = '';
-      checkForNewPosition();
+      checkForNewPosition(true);
     }
   });
 
@@ -827,16 +1607,14 @@
   // ═══════════════════════════════════════════
 
   function init() {
-    console.log('[DeepGambit] Chess AI Assistant loaded on chess.com');
+    console.log('[DeepGambit v2.2] Stockfish 19 NNUE loaded on chess.com');
     createUI();
     loadSettings();
-    initEngine();
   }
 
-  // Wait for page to be ready
-  if (document.readyState === 'complete') {
+  if (document.readyState === 'complete' || document.readyState === 'interactive') {
     init();
   } else {
-    window.addEventListener('load', init);
+    window.addEventListener('DOMContentLoaded', init, { once: true });
   }
 })();

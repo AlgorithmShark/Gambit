@@ -3,150 +3,244 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>DeepGambit Settings</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <title>DeepGambit</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
   <div class="app">
     <!-- Header -->
     <header class="header">
-      <div class="logo">
-        <div class="logo-icon">♞</div>
-        <div>
-          <h1>DeepGambit</h1>
-          <p class="subtitle">AI Chess Assistant</p>
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+            <path d="M19 22H5v-2h14v2M17.16 8.26A8.94 8.94 0 0 1 18 12v6H6v-2.5c0-1.67 1.15-3.11 2.75-3.5l2.25-.54L10 9.5l-2.6.87-.9-1.8L9.6 5.5 11 2l2.14 1.61C14.77 4.83 16.31 6.42 17.16 8.26Z"/>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-row">
+            <h1>DeepGambit</h1>
+            <span class="version-text">2.2</span>
+          </div>
+          <p class="subtitle">Stockfish 19 chess assistant</p>
         </div>
       </div>
-      <button id="power-btn" class="power-btn" title="Toggle Engine">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5">
-          <path d="M12 2v6M18.36 6.64A9 9 0 1 1 5.64 6.64"/>
+
+      <button id="power-btn" type="button" class="power-btn" title="Toggle engine (Ctrl+Shift+G)" aria-label="Toggle engine">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+          <path d="M12 2v6M18.36 6.64a9 9 0 1 1-12.73 0"/>
         </svg>
       </button>
     </header>
 
-    <!-- Status -->
-    <div id="status-bar" class="status-bar">
-      <span class="status-dot" id="status-dot"></span>
-      <span id="status-text">Disconnected</span>
+    <!-- Live Board Telemetry Card (Product Moment) -->
+    <section id="status-bar" class="telemetry-card" aria-label="Live game status">
+      <div class="telemetry-top">
+        <div class="status-left">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-text" class="status-text">Checking active tab…</span>
+        </div>
+        <span id="status-eval" class="status-eval hidden">0.0</span>
+      </div>
+
+      <div id="eval-bar-wrap" class="mini-eval-track hidden" aria-hidden="true">
+        <div id="mini-eval-fill" class="mini-eval-fill" style="width: 50%"></div>
+      </div>
+
+      <div id="status-meta" class="status-meta hidden"></div>
+
+      <div class="telemetry-actions">
+        <button id="status-action-btn" type="button" class="btn-primary hidden">Analyze</button>
+        <button id="copy-fen-btn" type="button" class="btn-secondary hidden">Copy FEN</button>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs" role="tablist" aria-label="Settings sections">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="play">Play</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="engine">Engine and display</button>
+    </nav>
+
+    <!-- TAB 1: Play -->
+    <div id="tab-play" class="tab-panel" role="tabpanel">
+      <section class="section">
+        <h2 class="section-title">Difficulty</h2>
+        <div class="difficulty-grid" id="difficulty-grid">
+          <button type="button" class="diff-btn" data-level="beginner">
+            <span class="diff-name">Beginner</span>
+            <span class="diff-elo">1320</span>
+          </button>
+          <button type="button" class="diff-btn" data-level="intermediate">
+            <span class="diff-name">Intermediate</span>
+            <span class="diff-elo">1650</span>
+          </button>
+          <button type="button" class="diff-btn" data-level="expert">
+            <span class="diff-name">Expert</span>
+            <span class="diff-elo">2300</span>
+          </button>
+          <button type="button" class="diff-btn" data-level="extreme">
+            <span class="diff-name">Extreme</span>
+            <span class="diff-elo">3500+</span>
+          </button>
+          <button type="button" class="diff-btn diff-btn-wide" data-level="custom">
+            <span class="diff-name">Custom strength</span>
+            <span class="diff-elo">Manual depth and skill</span>
+          </button>
+        </div>
+
+        <div id="custom-settings" class="sub-panel hidden">
+          <div class="slider-group">
+            <label for="custom-depth">Search depth <strong id="depth-val">14</strong></label>
+            <input type="range" id="custom-depth" min="1" max="26" value="14" class="slider">
+          </div>
+          <div class="slider-group">
+            <label for="custom-skill">Skill level <strong id="skill-val">10</strong></label>
+            <input type="range" id="custom-skill" min="0" max="20" value="10" class="slider">
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <h2 class="section-title">Play mode</h2>
+        <div class="segmented">
+          <button type="button" class="mode-btn active" data-mode="hint" id="mode-hint">
+            <span class="mode-title">Hint only</span>
+            <span class="mode-sub">Arrows and SAN lines</span>
+          </button>
+          <button type="button" class="mode-btn" data-mode="auto" id="mode-auto">
+            <span class="mode-title">Auto move</span>
+            <span class="mode-sub">Plays on your turn</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="toggle-row">
+          <div>
+            <span class="toggle-label">Human timing</span>
+            <span class="toggle-desc">Gaussian move delay and curved pointer path</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="human-toggle" checked>
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div id="delay-settings" class="sub-panel">
+          <div class="slider-group">
+            <label for="delay-min">Min delay <strong id="delay-min-val">1.0s</strong></label>
+            <input type="range" id="delay-min" min="500" max="5000" step="100" value="1000" class="slider">
+          </div>
+          <div class="slider-group">
+            <label for="delay-max">Max delay <strong id="delay-max-val">4.5s</strong></label>
+            <input type="range" id="delay-max" min="1000" max="15000" step="100" value="4500" class="slider">
+          </div>
+        </div>
+      </section>
     </div>
 
-    <!-- Difficulty Section -->
-    <section class="section">
-      <h2 class="section-title">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>
-        Difficulty
-      </h2>
-      <div class="difficulty-grid" id="difficulty-grid">
-        <button class="diff-btn" data-level="beginner">
-          <span class="diff-icon">🌱</span>
-          <span class="diff-name">Beginner</span>
-          <span class="diff-elo">~1000</span>
-        </button>
-        <button class="diff-btn" data-level="intermediate">
-          <span class="diff-icon">⚔️</span>
-          <span class="diff-name">Intermediate</span>
-          <span class="diff-elo">~1500</span>
-        </button>
-        <button class="diff-btn" data-level="expert">
-          <span class="diff-icon">🏆</span>
-          <span class="diff-name">Expert</span>
-          <span class="diff-elo">~2200</span>
-        </button>
-        <button class="diff-btn" data-level="extreme">
-          <span class="diff-icon">💀</span>
-          <span class="diff-name">Extreme</span>
-          <span class="diff-elo">~3200</span>
-        </button>
-        <button class="diff-btn diff-btn-wide" data-level="custom">
-          <span class="diff-icon">⚙️</span>
-          <span class="diff-name">Custom</span>
-        </button>
-      </div>
+    <!-- TAB 2: Engine & Display -->
+    <div id="tab-engine" class="tab-panel hidden" role="tabpanel">
+      <section class="section">
+        <h2 class="section-title">Stockfish 19 engine</h2>
 
-      <!-- Custom Settings -->
-      <div id="custom-settings" class="custom-settings hidden">
-        <div class="slider-group">
-          <label>Search Depth: <strong id="depth-val">10</strong></label>
-          <input type="range" id="custom-depth" min="1" max="25" value="10" class="slider">
+        <div class="field-group">
+          <label for="engine-type">Engine build</label>
+          <select id="engine-type" class="select-input">
+            <option value="auto">Auto (best WASM build)</option>
+            <option value="sf19-mt">SF19 NNUE multi-thread (WASM)</option>
+            <option value="sf19-st">SF19 NNUE single-thread (WASM)</option>
+            <option value="sf19-asm">SF19 pure JS (compatibility)</option>
+          </select>
         </div>
-        <div class="slider-group">
-          <label>Skill Level: <strong id="skill-val">10</strong></label>
-          <input type="range" id="custom-skill" min="0" max="20" value="10" class="slider">
-        </div>
-      </div>
-    </section>
 
-    <!-- Play Mode Section -->
-    <section class="section">
-      <h2 class="section-title">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 3l14 9-14 9V3z"/></svg>
-        Play Mode
-      </h2>
-      <div class="mode-toggle">
-        <button class="mode-btn active" data-mode="hint" id="mode-hint">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
-          <span>Hint Only</span>
-          <small>Shows arrows & highlights</small>
-        </button>
-        <button class="mode-btn" data-mode="auto" id="mode-auto">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
-          <span>Auto Move</span>
-          <small>Plays moves automatically</small>
-        </button>
-      </div>
-    </section>
-
-    <!-- Human Simulation Section -->
-    <section class="section">
-      <h2 class="section-title">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z"/></svg>
-        Human Simulation
-      </h2>
-      <div class="toggle-row">
-        <div>
-          <span class="toggle-label">Human-Like Moves</span>
-          <small class="toggle-desc">Adds realistic delays & mouse movement</small>
+        <div class="slider-group field-spacer" id="threads-group">
+          <label for="threads-slider">CPU threads <strong id="threads-val">4</strong></label>
+          <input type="range" id="threads-slider" min="1" max="8" value="4" class="slider">
         </div>
-        <label class="switch">
-          <input type="checkbox" id="human-toggle" checked>
-          <span class="switch-slider"></span>
-        </label>
-      </div>
 
-      <div id="delay-settings" class="delay-settings">
-        <div class="slider-group">
-          <label>Min Delay: <strong id="delay-min-val">1.0s</strong></label>
-          <input type="range" id="delay-min" min="500" max="5000" step="100" value="1000" class="slider">
+        <div class="hash-row field-spacer">
+          <span class="field-label">Hash table</span>
+          <div class="hash-pills" id="hash-pills">
+            <button type="button" class="hash-btn" data-hash="16">16M</button>
+            <button type="button" class="hash-btn active" data-hash="32">32M</button>
+            <button type="button" class="hash-btn" data-hash="64">64M</button>
+            <button type="button" class="hash-btn" data-hash="128">128M</button>
+          </div>
         </div>
-        <div class="slider-group">
-          <label>Max Delay: <strong id="delay-max-val">5.0s</strong></label>
-          <input type="range" id="delay-max" min="1000" max="15000" step="100" value="5000" class="slider">
-        </div>
-      </div>
 
-      <div class="toggle-row">
-        <div>
-          <span class="toggle-label">Show Arrows</span>
-          <small class="toggle-desc">Draw move arrows on the board</small>
+        <div class="slider-group field-spacer">
+          <label for="multipv-slider">Candidate lines (MultiPV) <strong id="multipv-val">3</strong></label>
+          <input type="range" id="multipv-slider" min="1" max="5" value="3" class="slider">
         </div>
-        <label class="switch">
-          <input type="checkbox" id="arrows-toggle" checked>
-          <span class="switch-slider"></span>
-        </label>
-      </div>
+      </section>
 
-      <div class="slider-group" style="margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.06);">
-        <label>Analysis Lines (MultiPV): <strong id="multipv-val">3</strong></label>
-        <input type="range" id="multipv-slider" min="1" max="5" value="3" class="slider">
-      </div>
-    </section>
+      <section class="section">
+        <h2 class="section-title">Board display</h2>
+
+        <div class="toggle-row">
+          <div>
+            <span class="toggle-label">Move arrows</span>
+            <span class="toggle-desc">Draw arrows and square highlights on the board</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="arrows-toggle" checked>
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            <span class="toggle-label">Multi-line arrows</span>
+            <span class="toggle-desc">Show top candidate moves ranked by color</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="multi-arrows-toggle" checked>
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            <span class="toggle-label">Live eval and threats</span>
+            <span class="toggle-desc">Analyze opponent turn and highlight threats</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="live-analysis-toggle" checked>
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            <span class="toggle-label">Floating eval panel</span>
+            <span class="toggle-desc">Show draggable HUD with sparkline and SAN lines</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="eval-bar-toggle" checked>
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle-row">
+          <div>
+            <span class="toggle-label">Move quality tags</span>
+            <span class="toggle-desc">Label played moves from Best to Blunder</span>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="move-quality-toggle" checked>
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+      </section>
+    </div>
 
     <!-- Footer -->
     <footer class="footer">
-      <span>DeepGambit v1.1 — Educational Use Only</span>
-      <span class="footer-shortcut">Toggle: Ctrl+Shift+G</span>
+      <div class="shortcut-row">
+        <span><kbd>Ctrl+Shift+G</kbd> Toggle</span>
+        <span><kbd>Alt+Shift+G</kbd> Analyze</span>
+      </div>
+      <span class="disclaimer">Educational and analysis use only</span>
     </footer>
   </div>
 

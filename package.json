@@ -1,0 +1,12 @@
+{
+  "name": "deepgambit",
+  "version": "2.2.0",
+  "private": true,
+  "description": "Stockfish 19 NNUE WebAssembly chess assistant Chrome extension for chess.com",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:unit": "node --test tests/chess-core.test.mjs",
+    "test:engine": "node --test tests/engine-uci.test.mjs",
+    "test:e2e": "node --test tests/extension-e2e.test.mjs"
+  }
+}

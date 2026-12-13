@@ -1,284 +1,503 @@
 /* ============================================
-   DeepGambit — Overlay Styles for chess.com
-   Highlights, arrows, and status indicators
+   DeepGambit v2.2 — Tournament Slate Overlay
+   Quiet warm-graphite surfaces, crisp 4px grid,
+   zero glows, zero blur slop, rich eval chart.
    ============================================ */
 
-/* === Best Move Highlight Squares === */
+/* === Move Highlight Squares === */
 .deepgambit-highlight {
   position: absolute;
   pointer-events: none;
   z-index: 50;
-  border-radius: 4px;
-  transition: opacity 0.3s ease;
+  box-sizing: border-box;
+  transition: opacity 0.16s ease;
 }
 
 .deepgambit-highlight-from {
-  background: radial-gradient(circle, rgba(76, 217, 100, 0.55) 0%, rgba(76, 217, 100, 0.25) 70%, transparent 100%);
-  box-shadow: inset 0 0 12px rgba(76, 217, 100, 0.5);
+  background: rgba(111, 163, 94, 0.26);
+  box-shadow: inset 0 0 0 2px rgba(111, 163, 94, 0.55);
 }
 
 .deepgambit-highlight-to {
-  background: radial-gradient(circle, rgba(52, 199, 89, 0.65) 0%, rgba(52, 199, 89, 0.3) 70%, transparent 100%);
-  box-shadow: inset 0 0 16px rgba(52, 199, 89, 0.6);
-  animation: deepgambit-pulse 1.8s ease-in-out infinite;
+  background: rgba(111, 163, 94, 0.4);
+  box-shadow: inset 0 0 0 2px rgba(139, 191, 122, 0.85);
 }
 
-@keyframes deepgambit-pulse {
-  0%, 100% { opacity: 0.8; transform: scale(1); }
-  50% { opacity: 1; transform: scale(1.02); }
+.deepgambit-highlight-threat-from {
+  background: rgba(201, 91, 91, 0.2);
+  box-shadow: inset 0 0 0 2px rgba(201, 91, 91, 0.45);
 }
 
-/* === Arrow Overlay (SVG) === */
+.deepgambit-highlight-threat-to {
+  background: rgba(201, 91, 91, 0.32);
+  box-shadow: inset 0 0 0 2px rgba(217, 118, 118, 0.78);
+}
+
+/* === SVG Arrow Overlay === */
 .deepgambit-arrow-layer {
   position: absolute;
-  top: 0;
-  left: 0;
+  inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
   z-index: 55;
+  overflow: visible;
 }
 
-.deepgambit-arrow-line {
-  stroke: rgba(76, 217, 100, 0.8);
-  stroke-width: 8;
-  stroke-linecap: round;
-  fill: none;
-  filter: drop-shadow(0 0 4px rgba(76, 217, 100, 0.5));
-}
-
-.deepgambit-arrow-head {
-  fill: rgba(76, 217, 100, 0.8);
-  filter: drop-shadow(0 0 4px rgba(76, 217, 100, 0.5));
-}
-
-/* === Floating Status Badge === */
-.deepgambit-status {
+/* === Unified Draggable Tournament HUD === */
+.deepgambit-hud {
   position: fixed;
   bottom: 20px;
   right: 20px;
   z-index: 10000;
-  padding: 10px 18px;
+  width: 256px;
   border-radius: 12px;
-  font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
-  font-size: 13px;
-  font-weight: 600;
-  color: #fff;
-  background: linear-gradient(135deg, rgba(30, 30, 45, 0.95), rgba(20, 20, 35, 0.95));
-  border: 1px solid rgba(76, 217, 100, 0.3);
-  backdrop-filter: blur(12px);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4), 0 0 16px rgba(76, 217, 100, 0.15);
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  cursor: pointer;
-  transition: all 0.3s ease;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #f2f0e8;
+  background: #141413;
+  border: 1px solid rgba(242, 240, 232, 0.1);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
   user-select: none;
+  overflow: hidden;
+  transition: border-color 0.16s ease;
 }
 
-.deepgambit-status:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5), 0 0 24px rgba(76, 217, 100, 0.25);
-  border-color: rgba(76, 217, 100, 0.5);
+.deepgambit-hud.engine-on {
+  border-color: rgba(111, 163, 94, 0.35);
+}
+
+.deepgambit-hud.dragging {
+  cursor: grabbing;
+}
+
+/* Header / Drag Handle */
+.deepgambit-hud-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
+  cursor: grab;
+  background: #1b1b19;
+}
+
+.deepgambit-hud-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .deepgambit-status-dot {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  background: #4cd964;
-  box-shadow: 0 0 8px rgba(76, 217, 100, 0.6);
-  animation: deepgambit-dot-pulse 2s ease-in-out infinite;
+  flex-shrink: 0;
+  background: #6fa35e;
 }
 
 .deepgambit-status-dot.inactive {
-  background: #ff3b30;
-  box-shadow: 0 0 8px rgba(255, 59, 48, 0.6);
-  animation: none;
+  background: #66645d;
 }
 
 .deepgambit-status-dot.thinking {
-  background: #ffcc00;
-  box-shadow: 0 0 8px rgba(255, 204, 0, 0.6);
-  animation: deepgambit-dot-pulse 0.6s ease-in-out infinite;
-}
-
-@keyframes deepgambit-dot-pulse {
-
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-
-  50% {
-    opacity: 0.5;
-    transform: scale(0.8);
-  }
+  background: #d4a24c;
 }
 
 .deepgambit-status-text {
-  letter-spacing: 0.3px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #f2f0e8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-/* === Evaluation Bar === */
-.deepgambit-eval-bar {
-  position: fixed;
-  bottom: 70px;
-  right: 20px;
-  z-index: 10000;
-  width: 200px;
-  padding: 12px 16px;
-  border-radius: 12px;
-  font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
-  background: linear-gradient(135deg, rgba(30, 30, 45, 0.95), rgba(20, 20, 35, 0.95));
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  backdrop-filter: blur(12px);
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
-  display: none;
-}
-
-.deepgambit-eval-bar.visible {
-  display: block;
-  animation: deepgambit-slide-up 0.3s ease-out;
-}
-
-@keyframes deepgambit-slide-up {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-.deepgambit-eval-header {
+.deepgambit-hud-actions {
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  margin-bottom: 6px;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
-.deepgambit-eval-label {
-  font-size: 11px;
-  color: rgba(255, 255, 255, 0.5);
-  text-transform: uppercase;
-  letter-spacing: 1px;
+.deepgambit-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #b5b2a8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
-.deepgambit-depth {
-  font-size: 10px;
-  color: rgba(76, 217, 100, 0.7);
-  font-weight: 600;
-  letter-spacing: 0.5px;
+@media (hover: hover) {
+  .deepgambit-icon-btn:hover {
+    background: #272724;
+    color: #f2f0e8;
+  }
+}
+
+.deepgambit-icon-btn:focus-visible {
+  outline: 2px solid #6fa35e;
+  outline-offset: 1px;
+}
+
+.deepgambit-btn-power.active {
+  color: #8bbf7a;
+  background: rgba(111, 163, 94, 0.16);
+  border-color: rgba(111, 163, 94, 0.35);
+}
+
+/* HUD Body */
+.deepgambit-hud-body {
+  display: none;
+  padding: 12px;
+  border-top: 1px solid rgba(242, 240, 232, 0.08);
+}
+
+.deepgambit-hud.body-visible:not(.collapsed) .deepgambit-hud-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Product Moment: Eval Bar + Advantage Sparkline */
+.deepgambit-eval-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  border-radius: 8px;
+  background: #1b1b19;
+  border: 1px solid rgba(242, 240, 232, 0.07);
+}
+
+.deepgambit-gauge-track {
+  position: relative;
+  height: 6px;
+  width: 100%;
+  border-radius: 3px;
+  background: #2b2b27;
+  overflow: hidden;
+}
+
+.deepgambit-gauge-fill {
+  height: 100%;
+  background: #eae7dc;
+  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.deepgambit-sparkline {
+  width: 100%;
+  height: 24px;
+  display: block;
+}
+
+.deepgambit-spark-mid {
+  stroke: rgba(242, 240, 232, 0.14);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+.deepgambit-spark-area {
+  fill: rgba(234, 231, 220, 0.12);
+}
+
+.deepgambit-spark-line {
+  fill: none;
+  stroke: #eae7dc;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Eval Readout Row */
+.deepgambit-eval-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .deepgambit-eval-value {
-  font-size: 22px;
-  font-weight: 700;
-  color: #fff;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: #f2f0e8;
 }
 
 .deepgambit-eval-value.positive {
-  color: #4cd964;
+  color: #8bbf7a;
 }
 
 .deepgambit-eval-value.negative {
-  color: #ff3b30;
+  color: #df7c7c;
 }
 
-.deepgambit-eval-move {
-  font-size: 13px;
-  color: rgba(255, 255, 255, 0.7);
-  margin-top: 4px;
+.deepgambit-eval-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
-/* === MultiPV Lines === */
+.deepgambit-quality-tag {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #242421;
+  color: #b5b2a8;
+}
+
+.deepgambit-quality-tag.hidden {
+  display: none;
+}
+
+.deepgambit-quality-tag.quality-best {
+  background: rgba(111, 163, 94, 0.2);
+  color: #95c985;
+}
+
+.deepgambit-quality-tag.quality-good {
+  background: rgba(110, 158, 198, 0.18);
+  color: #99c4e6;
+}
+
+.deepgambit-quality-tag.quality-inaccuracy {
+  background: rgba(212, 162, 76, 0.2);
+  color: #e6bc70;
+}
+
+.deepgambit-quality-tag.quality-mistake,
+.deepgambit-quality-tag.quality-blunder {
+  background: rgba(201, 91, 91, 0.22);
+  color: #ea8f8f;
+}
+
+.deepgambit-turn-pill {
+  font-size: 11px;
+  font-weight: 500;
+  color: #b5b2a8;
+}
+
+.deepgambit-turn-pill.ours {
+  color: #8bbf7a;
+}
+
+.deepgambit-turn-pill.theirs {
+  color: #df7c7c;
+}
+
+.deepgambit-depth {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: #98958b;
+}
+
+/* Best Move Row */
+.deepgambit-best-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  background: #1b1b19;
+  border: 1px solid rgba(242, 240, 232, 0.07);
+}
+
+.deepgambit-best-san {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 15px;
+  font-weight: 600;
+  color: #f2f0e8;
+}
+
+.deepgambit-best-san.threat {
+  color: #ea8f8f;
+}
+
+.deepgambit-best-uci {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #b5b2a8;
+}
+
+/* Opening & Material Telemetry */
+.deepgambit-telemetry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #b5b2a8;
+}
+
+.deepgambit-opening {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.deepgambit-material {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: #98958b;
+  flex-shrink: 0;
+}
+
+/* MultiPV Lines */
 .deepgambit-eval-lines {
   display: none;
-  margin-top: 8px;
   padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid rgba(242, 240, 232, 0.08);
+  max-height: 144px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .deepgambit-eval-lines.visible {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .deepgambit-eval-line {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 3px 0;
+  padding: 4px 6px;
+  border-radius: 6px;
   font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
 }
 
-.deepgambit-eval-line+.deepgambit-eval-line {
-  border-top: 1px solid rgba(255, 255, 255, 0.04);
+@media (hover: hover) {
+  .deepgambit-eval-line:hover {
+    background: #242421;
+  }
+}
+
+.deepgambit-line-rank {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 500;
+  flex-shrink: 0;
+  background: #242421;
+  color: #b5b2a8;
+}
+
+.deepgambit-eval-line[data-rank="1"] .deepgambit-line-rank {
+  background: rgba(111, 163, 94, 0.22);
+  color: #95c985;
+}
+
+.deepgambit-eval-line[data-rank="2"] .deepgambit-line-rank {
+  background: rgba(110, 158, 198, 0.2);
+  color: #99c4e6;
+}
+
+.deepgambit-eval-line[data-rank="3"] .deepgambit-line-rank {
+  background: rgba(212, 162, 76, 0.2);
+  color: #e6bc70;
 }
 
 .deepgambit-eval-line-score {
-  font-weight: 700;
-  min-width: 42px;
-  font-size: 11px;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  min-width: 40px;
+  flex-shrink: 0;
 }
 
 .deepgambit-eval-line-score.positive {
-  color: #4cd964;
+  color: #8bbf7a;
 }
 
 .deepgambit-eval-line-score.negative {
-  color: #ff3b30;
+  color: #df7c7c;
 }
 
 .deepgambit-eval-line-moves {
-  color: rgba(255, 255, 255, 0.5);
-  font-family: 'Courier New', monospace;
-  font-size: 10px;
-  letter-spacing: 0.3px;
+  color: #c9c6bc;
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* === Move made notification === */
+/* HUD Footer */
+.deepgambit-hud-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(242, 240, 232, 0.08);
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #98958b;
+}
+
+.deepgambit-engine-chip {
+  font-weight: 500;
+  color: #b5b2a8;
+}
+
+.deepgambit-nps {
+  font-variant-numeric: tabular-nums;
+}
+
+/* === Quiet Toast Notification === */
 .deepgambit-notification {
   position: fixed;
   top: 20px;
   right: 20px;
   z-index: 10001;
-  padding: 12px 20px;
-  border-radius: 10px;
-  font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
-  font-size: 13px;
-  color: #fff;
-  background: linear-gradient(135deg, rgba(76, 217, 100, 0.9), rgba(52, 199, 89, 0.9));
-  box-shadow: 0 8px 24px rgba(76, 217, 100, 0.3);
-  animation: deepgambit-notif 3s ease-in-out forwards;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  font-size: 12px;
+  font-weight: 500;
+  color: #f2f0e8;
+  background: #1b1b19;
+  border: 1px solid rgba(111, 163, 94, 0.45);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+  animation: deepgambit-notif 2.1s ease-out forwards;
   pointer-events: none;
 }
 
 @keyframes deepgambit-notif {
-  0% {
-    opacity: 0;
-    transform: translateY(-10px);
-  }
+  0%   { opacity: 0; transform: translateY(-4px); }
+  12%  { opacity: 1; transform: translateY(0); }
+  85%  { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; transform: translateY(-4px); }
+}
 
-  10% {
-    opacity: 1;
-    transform: translateY(0);
+@media (prefers-reduced-motion: reduce) {
+  .deepgambit-notification {
+    animation: none;
   }
-
-  80% {
-    opacity: 1;
-    transform: translateY(0);
-  }
-
-  100% {
-    opacity: 0;
-    transform: translateY(-10px);
+  .deepgambit-gauge-fill {
+    transition: none;
   }
 }
